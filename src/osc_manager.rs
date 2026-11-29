@@ -21,6 +21,9 @@ const ADDR_TEMPO: &str = "/tempo/raw";
 const ADDR_PLAY: &str = "/play";
 const ADDR_STOP: &str = "/stop";
 const ADDR_PROJECT_NAME: &str = "/project/name";
+/// Open project tabs and the active tab index as a JSON string, sent by
+/// `send_project_name.lua` (`{"tabs":[...],"active":0}`).
+const ADDR_PROJECT_TABS: &str = "/project/tabs";
 const ADDR_TITLE: &str = "/title";
 /// Full project track list as a JSON string, sent by the
 /// `send_project_tracks.lua` ReaScript (Reaper's OSC surface lacks routing,
@@ -85,6 +88,8 @@ pub enum ReaperStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectState {
     pub name: String,
+    pub tabs: Vec<String>,
+    pub active_tab: Option<usize>,
     pub bpm: f32,
     pub is_playing: bool,
     pub reaper: ReaperStatus,
@@ -94,6 +99,8 @@ impl Default for ProjectState {
     fn default() -> Self {
         Self {
             name: "Untitled Project".to_string(),
+            tabs: Vec::new(),
+            active_tab: None,
             bpm: 120.0,
             is_playing: false,
             reaper: ReaperStatus::Offline,
@@ -169,6 +176,13 @@ pub struct ProjectTrack {
     pub outputs: Vec<HardwareOutput>,
 }
 
+/// Payload of `/project/tabs`.
+#[derive(Debug, Deserialize)]
+struct ProjectTabsPayload {
+    tabs: Vec<String>,
+    active: Option<usize>,
+}
+
 /// Payload of `/project/tracks`.
 #[derive(Debug, Deserialize)]
 struct ProjectTracksPayload {
@@ -192,20 +206,11 @@ pub enum MixerCommand {
     /// re-send its full feedback state.
     Refresh,
     /// Set the fader of slot `slot` (1-based) to a normalized value.
-    SetVolume {
-        slot: usize,
-        value: f32,
-    },
+    SetVolume { slot: usize, value: f32 },
     /// Mute or unmute slot `slot` (1-based).
-    SetMute {
-        slot: usize,
-        muted: bool,
-    },
+    SetMute { slot: usize, muted: bool },
     /// Solo or unsolo slot `slot` (1-based).
-    SetSolo {
-        slot: usize,
-        soloed: bool,
-    },
+    SetSolo { slot: usize, soloed: bool },
 }
 
 impl MixerCommand {
@@ -277,7 +282,9 @@ fn parse_track_update(msg: &OscMessage) -> Option<TrackUpdate> {
         ("volume", OscType::Float(v)) if v.is_finite() => {
             Some(TrackUpdate::Volume(slot, v.clamp(0.0, 1.0)))
         }
-        ("vu", OscType::Float(v)) if v.is_finite() => Some(TrackUpdate::Vu(slot, v.clamp(0.0, 1.0))),
+        ("vu", OscType::Float(v)) if v.is_finite() => {
+            Some(TrackUpdate::Vu(slot, v.clamp(0.0, 1.0)))
+        }
         ("mute", arg) => osc_bool(arg).map(|b| TrackUpdate::Mute(slot, b)),
         ("solo", arg) => osc_bool(arg).map(|b| TrackUpdate::Solo(slot, b)),
         _ => None,
@@ -465,6 +472,8 @@ pub async fn run_mixer_outbound(
 /// Listens for OSC feedback from Reaper and reacts to it:
 /// - `/tempo/raw` updates the displayed BPM and logs the beat interval.
 /// - `/project/name` and `/title` update the displayed project name.
+/// - `/project/tabs` (JSON string) replaces the list of open project tabs,
+///   highlights the active tab, and syncs the displayed project name.
 /// - `/play` (with a positive float arg) marks the transport as playing and
 ///   emits [`TransportState::Playing`] on `state_tx` and updates display state.
 /// - `/stop` (with a positive float arg) marks the transport as stopped and
@@ -691,6 +700,35 @@ pub(crate) async fn handle_message(msg: OscMessage, sinks: &FeedbackSinks<'_>) {
                 display_tx.send_modify(|state| state.name.clone_from(name));
             }
         }
+        ADDR_PROJECT_TABS => match msg.args.first() {
+            Some(OscType::String(json)) => match serde_json::from_str::<ProjectTabsPayload>(json) {
+                Ok(ProjectTabsPayload { tabs, active }) => {
+                    let active_tab = active.filter(|&i| i < tabs.len());
+                    let active_name = active_tab.and_then(|i| tabs.get(i)).cloned();
+                    // The script re-sends periodically; only notify on change.
+                    display_tx.send_if_modified(|state| {
+                        let name_changed = active_name.as_deref().is_some_and(|n| state.name != n);
+                        if state.tabs == tabs && state.active_tab == active_tab && !name_changed {
+                            false
+                        } else {
+                            debug!(
+                                count = tabs.len(),
+                                active_tab = ?active_tab,
+                                "Received project tabs"
+                            );
+                            if let Some(name) = active_name {
+                                state.name = name;
+                            }
+                            state.tabs = tabs;
+                            state.active_tab = active_tab;
+                            true
+                        }
+                    });
+                }
+                Err(e) => warn!(error = %e, "Ignoring malformed /project/tabs payload"),
+            },
+            _ => warn!("Received /project/tabs message without a string payload"),
+        },
         ADDR_REAPER_QUIT => set_reaper_status(ReaperStatus::Offline, sinks).await,
         ADDR_PROJECT_TRACKS => match msg.args.first() {
             Some(OscType::String(json)) => match serde_json::from_str::<ProjectTracksPayload>(json)
@@ -899,19 +937,43 @@ mod tests {
     #[test]
     fn mute_and_solo_commands_map_to_reaper_osc() {
         assert_eq!(
-            single(MixerCommand::SetMute { slot: 2, muted: true }.to_packet()),
+            single(
+                MixerCommand::SetMute {
+                    slot: 2,
+                    muted: true
+                }
+                .to_packet()
+            ),
             msg("/track/2/mute", OscType::Float(1.0))
         );
         assert_eq!(
-            single(MixerCommand::SetMute { slot: 2, muted: false }.to_packet()),
+            single(
+                MixerCommand::SetMute {
+                    slot: 2,
+                    muted: false
+                }
+                .to_packet()
+            ),
             msg("/track/2/mute", OscType::Float(0.0))
         );
         assert_eq!(
-            single(MixerCommand::SetSolo { slot: 8, soloed: true }.to_packet()),
+            single(
+                MixerCommand::SetSolo {
+                    slot: 8,
+                    soloed: true
+                }
+                .to_packet()
+            ),
             msg("/track/8/solo", OscType::Float(1.0))
         );
         assert_eq!(
-            single(MixerCommand::SetSolo { slot: 8, soloed: false }.to_packet()),
+            single(
+                MixerCommand::SetSolo {
+                    slot: 8,
+                    soloed: false
+                }
+                .to_packet()
+            ),
             msg("/track/8/solo", OscType::Float(0.0))
         );
     }
@@ -977,6 +1039,8 @@ mod tests {
         async fn populated() -> Self {
             let h = Self::new(ProjectState {
                 name: "Live Set".into(),
+                tabs: vec!["Intro".into(), "Live Set".into()],
+                active_tab: Some(1),
                 bpm: 98.0,
                 is_playing: true,
                 reaper: ReaperStatus::Ready,
@@ -1492,6 +1556,8 @@ mod tests {
             *display_rx.borrow(),
             ProjectState {
                 name: "Window Title".to_string(),
+                tabs: Vec::new(),
+                active_tab: None,
                 bpm: 134.5,
                 is_playing: true,
                 reaper: ReaperStatus::Offline,
@@ -1506,6 +1572,8 @@ mod tests {
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportState>(4);
         let initial = ProjectState {
             name: "Existing Project".to_string(),
+            tabs: vec!["Existing Project".to_string()],
+            active_tab: Some(0),
             bpm: 110.0,
             is_playing: false,
             reaper: ReaperStatus::Ready,
@@ -1600,5 +1668,99 @@ mod tests {
         )
         .await;
         assert_eq!(display_rx.borrow().bpm, 120.5);
+    }
+
+    #[tokio::test]
+    async fn project_tabs_payload_updates_tabs_active_and_name_only_when_changed() {
+        let play_state = new_play_state();
+        let (state_tx, _state_rx) = mpsc::channel::<TransportState>(4);
+        let (display_tx, mut display_rx) = watch::channel(ProjectState::default());
+
+        let payload = msg(
+            "/project/tabs",
+            OscType::String(r#"{"tabs":["Intro","Verse","Chorus"],"active":1}"#.into()),
+        );
+        display_rx.mark_unchanged();
+        feed_message(payload.clone(), &play_state, &state_tx, &display_tx).await;
+
+        assert!(display_rx.has_changed().unwrap());
+        {
+            let state = display_rx.borrow_and_update();
+            assert_eq!(state.tabs, vec!["Intro", "Verse", "Chorus"]);
+            assert_eq!(state.active_tab, Some(1));
+            assert_eq!(state.name, "Verse");
+        }
+
+        // Periodic heartbeats with identical tabs must not wake SSE subscribers.
+        feed_message(payload, &play_state, &state_tx, &display_tx).await;
+        assert!(!display_rx.has_changed().unwrap());
+
+        // Switching active tab updates active_tab and name.
+        feed_message(
+            msg(
+                "/project/tabs",
+                OscType::String(r#"{"tabs":["Intro","Verse","Chorus"],"active":2}"#.into()),
+            ),
+            &play_state,
+            &state_tx,
+            &display_tx,
+        )
+        .await;
+        assert!(display_rx.has_changed().unwrap());
+        {
+            let state = display_rx.borrow_and_update();
+            assert_eq!(state.active_tab, Some(2));
+            assert_eq!(state.name, "Chorus");
+        }
+    }
+
+    #[tokio::test]
+    async fn project_tabs_out_of_bounds_active_index_becomes_none() {
+        let play_state = new_play_state();
+        let (state_tx, _state_rx) = mpsc::channel::<TransportState>(4);
+        let (display_tx, display_rx) = watch::channel(ProjectState::default());
+
+        feed_message(
+            msg(
+                "/project/tabs",
+                OscType::String(r#"{"tabs":["Only Tab"],"active":5}"#.into()),
+            ),
+            &play_state,
+            &state_tx,
+            &display_tx,
+        )
+        .await;
+
+        let state = display_rx.borrow();
+        assert_eq!(state.tabs, vec!["Only Tab"]);
+        assert_eq!(state.active_tab, None);
+    }
+
+    #[tokio::test]
+    async fn malformed_project_tabs_payload_keeps_last_state() {
+        let play_state = new_play_state();
+        let (state_tx, _state_rx) = mpsc::channel::<TransportState>(4);
+        let (display_tx, display_rx) = watch::channel(ProjectState::default());
+
+        feed_message(
+            msg(
+                "/project/tabs",
+                OscType::String(r#"{"tabs":["A","B"],"active":0}"#.into()),
+            ),
+            &play_state,
+            &state_tx,
+            &display_tx,
+        )
+        .await;
+        let before = display_rx.borrow().clone();
+
+        for bad in [
+            msg("/project/tabs", OscType::String("not json".into())),
+            msg("/project/tabs", OscType::String(r#"{"active":0}"#.into())),
+            msg("/project/tabs", OscType::Float(1.0)),
+        ] {
+            feed_message(bad, &play_state, &state_tx, &display_tx).await;
+        }
+        assert_eq!(*display_rx.borrow(), before);
     }
 }

@@ -12,7 +12,7 @@ synchronization so status LEDs stay completely in sync with REAPER.
 
 - **Bidirectional Transport Sync:** Tracks actual REAPER transport state (`/play` and `/stop` feedback) rather than
   relying on optimistic local state. Works seamlessly when playback is toggled via laptop keyboard or UI clicks.
-- **Project Display Updates:** Shares REAPER project name (`/project/name` or `/title`), tempo (`/tempo/raw`) and
+- **Project Display Updates:** Shares open REAPER project tabs (`/project/tabs`), project name (`/project/name` or `/title`), tempo (`/tempo/raw`) and
   transport (`/play` / `/stop`) feedback with the web display in real time.
 - **Mixer View (`/mixer`):** A landscape fader view for mixer engineers, 8 tracks at a time with bank navigation.
   Tracks whose name starts with `_` are hidden, and every bank is filled with visible tracks. Faders are locked by
@@ -51,6 +51,7 @@ synchronization so status LEDs stay completely in sync with REAPER.
 | `/tempo/raw`         | Positive Float (BPM) | Updates displayed BPM & logs beat interval (ms) |            —            |
 | `/tempo`             | Normalized Float | Ignored; REAPER's `/tempo` feedback is not BPM |            —            |
 | `/project/name`      | String         | Updates displayed project name             |            —            |
+| `/project/tabs`      | String (JSON tab list & active index) | Updates open project tabs, active tab highlight, and project name (`/events`); sent by `send_project_name.lua` | — |
 | `/title`             | String         | Updates displayed project name             |            —            |
 | `/track/<1-64>/name`, `/number/str`, `/volume`, `/volume/str`, `/mute`, `/solo`, `/vu` | String / normalized Float | Updates the mixer state (`/mixer/events`) | — |
 | `/project/tracks`    | String (JSON track list) | Replaces the project track list (`/tracks/events`); sent by `send_project_tracks.lua` | — |

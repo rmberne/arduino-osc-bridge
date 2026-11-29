@@ -65,6 +65,8 @@ impl FromRef<AppState> for mpsc::Sender<MixerCommand> {
 #[derive(Serialize)]
 struct DisplayStateDTO<'a> {
     name: &'a str,
+    tabs: &'a [String],
+    active_tab: Option<usize>,
     bpm: f32,
     is_playing: bool,
     reaper: ReaperStatus,
@@ -75,6 +77,8 @@ impl<'a> From<&'a ProjectState> for DisplayStateDTO<'a> {
         let name = &state.name;
         Self {
             name: name.rfind('.').map_or(name, |idx| &name[..idx]),
+            tabs: &state.tabs,
+            active_tab: state.active_tab,
             bpm: state.bpm,
             is_playing: state.is_playing,
             reaper: state.reaper,
@@ -573,9 +577,7 @@ mod tests {
         let (state, _mixer_tx, mut cmd_rx) = app_state(display_rx);
         let app = create_app(state);
 
-        for (uri, expected) in [
-            ("/api/mixer/refresh", MixerCommand::Refresh),
-        ] {
+        for (uri, expected) in [("/api/mixer/refresh", MixerCommand::Refresh)] {
             let response = app
                 .clone()
                 .oneshot(
@@ -609,17 +611,26 @@ mod tests {
             (
                 "/api/mixer/tracks/2/mute",
                 r#"{"value":true}"#,
-                MixerCommand::SetMute { slot: 2, muted: true },
+                MixerCommand::SetMute {
+                    slot: 2,
+                    muted: true,
+                },
             ),
             (
                 "/api/mixer/tracks/2/mute",
                 r#"{"value":false}"#,
-                MixerCommand::SetMute { slot: 2, muted: false },
+                MixerCommand::SetMute {
+                    slot: 2,
+                    muted: false,
+                },
             ),
             (
                 "/api/mixer/tracks/64/solo",
                 r#"{"value":true}"#,
-                MixerCommand::SetSolo { slot: 64, soloed: true },
+                MixerCommand::SetSolo {
+                    slot: 64,
+                    soloed: true,
+                },
             ),
         ] {
             let response = app.clone().oneshot(post_json(uri, body)).await.unwrap();
@@ -783,6 +794,8 @@ mod tests {
         state_tx
             .send(ProjectState {
                 name: "Updated Project".to_string(),
+                tabs: vec!["First".to_string(), "Updated Project".to_string()],
+                active_tab: Some(1),
                 bpm: 128.0,
                 is_playing: true,
                 reaper: ReaperStatus::Ready,
@@ -796,6 +809,8 @@ mod tests {
             .unwrap();
         let updated = String::from_utf8(updated.to_vec()).unwrap();
         assert!(updated.contains(r#""name":"Updated Project""#));
+        assert!(updated.contains(r#""tabs":["First","Updated Project"]"#));
+        assert!(updated.contains(r#""active_tab":1"#));
         assert!(updated.contains(r#""bpm":128.0"#));
         assert!(updated.contains(r#""is_playing":true"#));
     }
@@ -814,12 +829,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             initial.as_ref(),
-            b"data: {\"name\":\"Untitled Project\",\"bpm\":120.0,\"is_playing\":false,\"reaper\":\"offline\"}\n\n"
+            b"data: {\"name\":\"Untitled Project\",\"tabs\":[],\"active_tab\":null,\"bpm\":120.0,\"is_playing\":false,\"reaper\":\"offline\"}\n\n"
         );
 
         state_tx
             .send(ProjectState {
                 name: "Studio \"A\"".to_string(),
+                tabs: vec!["Intro".to_string(), "Studio \"A\"".to_string()],
+                active_tab: Some(1),
                 bpm: 128.0,
                 is_playing: true,
                 reaper: ReaperStatus::Ready,
@@ -833,7 +850,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             updated.as_ref(),
-            b"data: {\"name\":\"Studio \\\"A\\\"\",\"bpm\":128.0,\"is_playing\":true,\"reaper\":\"ready\"}\n\n"
+            b"data: {\"name\":\"Studio \\\"A\\\"\",\"tabs\":[\"Intro\",\"Studio \\\"A\\\"\"],\"active_tab\":1,\"bpm\":128.0,\"is_playing\":true,\"reaper\":\"ready\"}\n\n"
         );
 
         drop(state_tx);
@@ -899,5 +916,53 @@ mod tests {
         assert!(event.contains(r#""name":"Live Project""#));
         assert!(event.contains(r#""bpm":126.0"#));
         assert!(event.contains(r#""is_playing":true"#));
+    }
+
+    #[tokio::test]
+    async fn project_tabs_feedback_is_published_through_the_events_endpoint() {
+        let (display_tx, display_rx) = watch::channel(ProjectState::default());
+        let play_state = new_play_state();
+        let (transport_tx, _transport_rx) = mpsc::channel::<TransportState>(4);
+        let (mixer_tx, _) = watch::channel(MixerState::default());
+        let (tracks_tx, _) = watch::channel(TrackList::default());
+        let sinks = FeedbackSinks {
+            play_state: &play_state,
+            state_tx: &transport_tx,
+            display_tx: &display_tx,
+            mixer_tx: &mixer_tx,
+            tracks_tx: &tracks_tx,
+        };
+        handle_message(
+            OscMessage {
+                addr: "/project/tabs".to_string(),
+                args: vec![OscType::String(
+                    r#"{"tabs":["Song 1","Song 2","Song 3"],"active":1}"#.to_string(),
+                )],
+            },
+            &sinks,
+        )
+        .await;
+
+        let app = test_app(display_rx);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let event = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let event = String::from_utf8(event.to_vec()).unwrap();
+
+        assert!(event.contains(r#""name":"Song 2""#));
+        assert!(event.contains(r#""tabs":["Song 1","Song 2","Song 3"]"#));
+        assert!(event.contains(r#""active_tab":1"#));
     }
 }

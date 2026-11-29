@@ -21,11 +21,38 @@
             box-sizing: border-box;
         }
 
-        .project {
-            font-size: clamp(1.25rem, 5vw, 2.5rem);
+        .project-tabs {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: clamp(0.4rem, 1.2vw, 0.75rem);
+            max-height: 32vh;
+            overflow-y: auto;
+            scrollbar-width: none;
+        }
+
+        .project-tabs::-webkit-scrollbar {
+            display: none;
+        }
+
+        .project-tab {
+            font-size: clamp(0.95rem, 3vw, 1.6rem);
+            font-weight: 600;
             color: #a1a1aa;
-            font-weight: 700;
+            background-color: #18181b;
+            border: 1px solid #27272a;
+            border-radius: 10px;
+            padding: clamp(0.35rem, 1vw, 0.6rem) clamp(0.7rem, 2vw, 1.1rem);
+            line-height: 1.2;
             overflow-wrap: anywhere;
+            transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+        }
+
+        .project-tab.active {
+            background-color: #fafafa;
+            color: #000;
+            border-color: #fafafa;
+            font-weight: 800;
         }
 
         .tempo {
@@ -64,7 +91,7 @@
     </style>
 </head>
 <body>
-<div id="project-name" class="project">Connecting...</div>
+<nav id="project-tabs" class="project-tabs" aria-label="Open projects"></nav>
 <div class="tempo"><span id="tempo-value">---</span> <span class="tempo-unit">BPM</span></div>
 <div id="status" class="status stopped">STOPPED</div>
 <reaper-status fullscreen></reaper-status>
@@ -75,7 +102,7 @@
         flashEnabled: false,
     };
     // DOM element references
-    const elProject = document.getElementById("project-name");
+    const elTabs = document.getElementById("project-tabs");
     const elTempo = document.getElementById("tempo-value");
     const elStatus = document.getElementById("status");
 
@@ -83,6 +110,7 @@
     let currentBpm = 120;
     let beatIntervalId = null;
     let flashTimeoutId = null;
+    let lastTabsKey = "";
 
     // Open SSE connection to the Axum route
     const evtSource = new EventSource("/events");
@@ -98,10 +126,11 @@
                 return;
             }
 
-            // 1. Update Project Title
-            if (elProject && data.name) {
-                elProject.innerText = data.name || "Untitled Project";
-            }
+            // 1. Update Open Project Tabs
+            const hasTabs = Array.isArray(data.tabs) && data.tabs.length > 0;
+            const tabs = hasTabs ? data.tabs : [data.name || "Untitled Project"];
+            const activeTab = hasTabs ? data.active_tab : 0;
+            renderTabs(tabs, activeTab);
 
             // 2. Update Tempo (BPM)
             if (data.bpm && data.bpm !== currentBpm) {
@@ -131,8 +160,34 @@
         console.warn("SSE connection interrupted. Browser will automatically retry...", err);
     };
 
+    function renderTabs(tabs, activeTab) {
+        if (!elTabs) return;
+        const key = JSON.stringify([tabs, activeTab]);
+        if (key === lastTabsKey) return;
+        lastTabsKey = key;
+
+        const fragment = document.createDocumentFragment();
+        let activeEl = null;
+        tabs.forEach((tabName, index) => {
+            const el = document.createElement("div");
+            const isActive = index === activeTab;
+            el.className = isActive ? "project-tab active" : "project-tab";
+            if (isActive) {
+                el.setAttribute("aria-current", "true");
+                activeEl = el;
+            }
+            el.textContent = tabName || "Untitled Project";
+            fragment.appendChild(el);
+        });
+        elTabs.replaceChildren(fragment);
+        if (activeEl) {
+            activeEl.scrollIntoView({block: "nearest", inline: "center", behavior: "smooth"});
+        }
+    }
+
     function resetDisplay() {
-        if (elProject) elProject.innerText = "";
+        lastTabsKey = "";
+        if (elTabs) elTabs.replaceChildren();
         if (elTempo) elTempo.innerText = "---";
         if (isPlaying) {
             isPlaying = false;
