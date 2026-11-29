@@ -24,6 +24,10 @@ const MIXER_HTML: &str = include_str!("../static/mixer.html");
 const TRACKS_HTML: &str = include_str!("../static/tracks.html");
 /// `<reaper-status>` web component shared by every view.
 const REAPER_STATUS_JS: &str = include_str!("../static/reaper-status.js");
+/// Minimum spacing between mixer SSE events. Meter (`/vu`) feedback changes
+/// many times per second; intermediate states are coalesced so clients only
+/// ever get the latest one, at most ~20 times per second.
+const MIXER_EVENT_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Shared state for all routes.
 #[derive(Clone)]
@@ -86,6 +90,10 @@ struct TrackDTO<'a> {
     number: &'a str,
     volume: f32,
     volume_str: &'a str,
+    muted: bool,
+    soloed: bool,
+    /// Peak meter level, normalized `0.0..=1.0`.
+    vu: f32,
 }
 
 #[derive(Serialize)]
@@ -107,6 +115,9 @@ impl<'a> From<&'a MixerState> for MixerStateDTO<'a> {
                 number: &t.number,
                 volume: t.volume,
                 volume_str: &t.volume_str,
+                muted: t.muted,
+                soloed: t.soloed,
+                vu: t.vu,
             })
             .collect();
         Self { tracks }
@@ -117,6 +128,11 @@ impl<'a> From<&'a MixerState> for MixerStateDTO<'a> {
 struct VolumeRequest {
     /// Normalized fader position in `0.0..=1.0`.
     value: f32,
+}
+
+#[derive(Deserialize)]
+struct ToggleRequest {
+    value: bool,
 }
 
 async fn ping() -> &'static str {
@@ -165,9 +181,15 @@ async fn sse_handler(
 async fn mixer_sse_handler(
     State(rx): State<watch::Receiver<MixerState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    sse_from_watch(rx, |state| {
-        serde_json::to_string(&MixerStateDTO::from(state)).unwrap_or_default()
-    })
+    // `throttle` doesn't poll the watch stream until the interval elapses,
+    // and a watch stream always yields the latest value, so bursts collapse.
+    let stream = WatchStream::new(rx)
+        .throttle(MIXER_EVENT_INTERVAL)
+        .map(|state| {
+            Ok(Event::default()
+                .data(serde_json::to_string(&MixerStateDTO::from(&state)).unwrap_or_default()))
+        });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 /// Streams the full project track list. Like the mixer stream, hidden (`_`)
@@ -218,6 +240,42 @@ async fn set_volume(
     .await
 }
 
+async fn set_mute(
+    State(tx): State<mpsc::Sender<MixerCommand>>,
+    Path(slot): Path<usize>,
+    Json(req): Json<ToggleRequest>,
+) -> StatusCode {
+    if !(1..=BANK_SIZE).contains(&slot) {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    send_mixer_command(
+        &tx,
+        MixerCommand::SetMute {
+            slot,
+            muted: req.value,
+        },
+    )
+    .await
+}
+
+async fn set_solo(
+    State(tx): State<mpsc::Sender<MixerCommand>>,
+    Path(slot): Path<usize>,
+    Json(req): Json<ToggleRequest>,
+) -> StatusCode {
+    if !(1..=BANK_SIZE).contains(&slot) {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    send_mixer_command(
+        &tx,
+        MixerCommand::SetSolo {
+            slot,
+            soloed: req.value,
+        },
+    )
+    .await
+}
+
 fn create_app(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_html))
@@ -231,6 +289,8 @@ fn create_app(state: AppState) -> Router {
         .route("/api/mixer/bank/prev", post(bank_prev))
         .route("/api/mixer/refresh", post(refresh))
         .route("/api/mixer/tracks/{slot}/volume", post(set_volume))
+        .route("/api/mixer/tracks/{slot}/mute", post(set_mute))
+        .route("/api/mixer/tracks/{slot}/solo", post(set_solo))
         .route("/ping", get(ping))
         .with_state(state)
 }
@@ -480,6 +540,8 @@ mod tests {
             s.tracks[0].number = "1".into();
             s.tracks[0].volume = 0.25;
             s.tracks[0].volume_str = "-12.00dB".into();
+            s.tracks[0].muted = true;
+            s.tracks[0].vu = 0.5;
             s.tracks[1].name = "_Click".into();
         });
         let updated = tokio::time::timeout(Duration::from_secs(1), body.next())
@@ -489,7 +551,7 @@ mod tests {
             .unwrap();
         let updated = String::from_utf8(updated.to_vec()).unwrap();
         assert!(updated.contains(
-            r#"{"slot":1,"name":"Bass","number":"1","volume":0.25,"volume_str":"-12.00dB"}"#
+            r#"{"slot":1,"name":"Bass","number":"1","volume":0.25,"volume_str":"-12.00dB","muted":true,"soloed":false,"vu":0.5}"#
         ));
         // Filtering hidden tracks is the UI's job; the stream carries them.
         assert!(updated.contains(r#""name":"_Click""#));
@@ -522,6 +584,7 @@ mod tests {
         }
 
         let response = app
+            .clone()
             .oneshot(post_json("/api/mixer/tracks/4/volume", r#"{"value":0.75}"#))
             .await
             .unwrap();
@@ -533,6 +596,80 @@ mod tests {
                 value: 0.75
             })
         );
+
+        for (uri, body, expected) in [
+            (
+                "/api/mixer/tracks/2/mute",
+                r#"{"value":true}"#,
+                MixerCommand::SetMute { slot: 2, muted: true },
+            ),
+            (
+                "/api/mixer/tracks/2/mute",
+                r#"{"value":false}"#,
+                MixerCommand::SetMute { slot: 2, muted: false },
+            ),
+            (
+                "/api/mixer/tracks/8/solo",
+                r#"{"value":true}"#,
+                MixerCommand::SetSolo { slot: 8, soloed: true },
+            ),
+        ] {
+            let response = app.clone().oneshot(post_json(uri, body)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{uri} {body}");
+            assert_eq!(cmd_rx.recv().await, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn mute_and_solo_reject_invalid_slot() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (state, _mixer_tx, mut cmd_rx) = app_state(display_rx);
+        let app = create_app(state);
+
+        for uri in [
+            "/api/mixer/tracks/0/mute",
+            "/api/mixer/tracks/9/mute",
+            "/api/mixer/tracks/0/solo",
+            "/api/mixer/tracks/9/solo",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(post_json(uri, r#"{"value":true}"#))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+        }
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn mixer_events_coalesce_rapid_meter_updates() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (state, mixer_tx, _cmd_rx) = app_state(display_rx);
+        let response = create_app(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/mixer/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let _initial = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap();
+
+        for i in 1..=50 {
+            mixer_tx.send_modify(|s| s.tracks[0].vu = i as f32 / 50.0);
+        }
+        let next = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // Only the latest value is delivered, not each intermediate one.
+        assert!(String::from_utf8_lossy(&next).contains(r#""vu":1.0"#));
     }
 
     #[tokio::test]

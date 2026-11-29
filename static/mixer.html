@@ -233,13 +233,93 @@
             text-overflow: ellipsis;
         }
 
+        /* Fader + meter, side by side */
+        .channel {
+            flex: 1 1 auto;
+            min-height: 0;
+            display: flex;
+            justify-content: center;
+            gap: 0.35rem;
+        }
+
         .fader {
             position: relative;
             flex: 1 1 auto;
             min-height: 0;
-            margin: 0 auto;
-            width: 100%;
             max-width: 4.5rem;
+        }
+
+        /* Peak meter (REAPER /track/@/vu). Same vertical travel as the rail. */
+        .meter {
+            position: relative;
+            flex: none;
+            width: 8px;
+            margin: calc(var(--cap-h) / 2) 0;
+            border-radius: 2px;
+            background: #09090b;
+            box-shadow: inset 0 0 0 1px #3f3f46;
+            overflow: hidden;
+        }
+
+        .meter-fill {
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(to top, #16a34a 0%, #22c55e 60%, #eab308 80%, #ef4444 95%);
+            clip-path: inset(calc((1 - var(--vu, 0)) * 100%) 0 0 0);
+        }
+
+        .meter-peak {
+            position: absolute;
+            left: 0;
+            right: 0;
+            height: 2px;
+            bottom: calc(var(--peak, 0) * 100% - 2px);
+            background: #fafafa;
+            opacity: 0.8;
+        }
+
+        .strip.muted .meter-fill {
+            filter: grayscale(1) brightness(0.6);
+        }
+
+        /* Mute / solo */
+        .ms {
+            display: flex;
+            gap: 0.3rem;
+        }
+
+        .ms button {
+            flex: 1 1 0;
+            min-width: 0;
+            padding: 0.45rem 0;
+            border-radius: 6px;
+            background: var(--panel-2);
+            color: var(--muted);
+            font-weight: 800;
+            font-size: clamp(0.8rem, 1.5vw, 1rem);
+            touch-action: manipulation;
+            opacity: 0.6;
+        }
+
+        body.unlocked .ms button {
+            opacity: 1;
+        }
+
+        .ms button.pending {
+            outline: 2px dashed var(--muted);
+            outline-offset: -2px;
+        }
+
+        .ms .mute[aria-pressed="true"] {
+            background: var(--danger);
+            color: #fff;
+            opacity: 1;
+        }
+
+        .ms .solo[aria-pressed="true"] {
+            background: #eab308;
+            color: #000;
+            opacity: 1;
         }
 
         /* Slot rail; clicking it does nothing on purpose (no jump-to-position). */
@@ -391,9 +471,16 @@
         el.hidden = true;
         el.innerHTML = `
             <div class="db">&ndash;</div>
-            <div class="fader" style="--pos: 0">
-                <div class="rail"><div class="level"></div></div>
-                <div class="cap"></div>
+            <div class="channel">
+                <div class="fader" style="--pos: 0">
+                    <div class="rail"><div class="level"></div></div>
+                    <div class="cap"></div>
+                </div>
+                <div class="meter"><div class="meter-fill"></div><div class="meter-peak"></div></div>
+            </div>
+            <div class="ms">
+                <button type="button" class="mute" aria-pressed="false" title="Mute">M</button>
+                <button type="button" class="solo" aria-pressed="false" title="Solo">S</button>
             </div>
             <div class="label"><div class="num"></div><div class="name"></div></div>`;
         const strip = {
@@ -404,6 +491,15 @@
             cap: el.querySelector(".cap"),
             num: el.querySelector(".num"),
             name: el.querySelector(".name"),
+            meter: el.querySelector(".meter"),
+            muteBtn: el.querySelector(".mute"),
+            soloBtn: el.querySelector(".solo"),
+            muted: false,
+            soloed: false,
+            vuTarget: 0,        // latest meter level from the server
+            vuShown: 0,         // displayed level (falls back smoothly)
+            peak: 0,            // peak-hold marker
+            peakUntil: 0,       // hold the peak marker until this timestamp
             volume: 0,          // local fader position (normalized 0..1)
             dragging: false,
             guardUntil: 0,      // ignore server volume until this timestamp
@@ -411,6 +507,7 @@
             pending: null,      // latest value waiting to be sent
         };
         attachFaderHandlers(strip);
+        attachToggleHandlers(strip);
         strips.push(strip);
         elStrips.appendChild(el);
     }
@@ -438,13 +535,18 @@
 
             const show = isVisibleTrack(track);
             strip.el.hidden = !show;
-            if (!show) continue;
+            if (!show) {
+                resetMeter(strip);
+                continue;
+            }
             visible++;
 
             strip.num.textContent = track.number ? `#${track.number}` : "";
             strip.name.textContent = track.name || `Track ${track.number}`;
             strip.name.title = strip.name.textContent;
             strip.db.textContent = track.volume_str || "–";
+            renderToggles(strip, track);
+            setMeterTarget(strip, track.vu || 0);
 
             // Don't fight the user's hand (or a stale echo right after release).
             if (!strip.dragging && performance.now() >= strip.guardUntil) {
@@ -455,6 +557,112 @@
         elBankLabel.textContent = numbers.length
             ? `Tracks ${Math.min(...numbers)}–${Math.max(...numbers)}`
             : "–";
+    }
+
+    // ---------- Meters ----------
+    // REAPER's OSC surface sends a normalized peak level per track
+    // (/track/@/vu); it has no loudness (LUFS) feedback. Values arrive at
+    // most ~20x/s, so the display decays smoothly between updates and keeps
+    // a peak-hold marker.
+    const METER_FALL_PER_SEC = 1.2;   // displayed level fall rate (normalized/s)
+    const PEAK_HOLD_MS = 1200;        // keep the peak marker this long
+    const PEAK_FALL_PER_SEC = 0.4;    // then let it fall at this rate
+    let meterFrame = null;
+    let lastMeterTime = 0;
+
+    function setMeterTarget(strip, value) {
+        strip.vuTarget = value;
+        if (meterFrame === null && (value > 0 || strip.vuShown > 0 || strip.peak > 0)) {
+            lastMeterTime = performance.now();
+            meterFrame = requestAnimationFrame(animateMeters);
+        }
+    }
+
+    function resetMeter(strip) {
+        strip.vuTarget = strip.vuShown = strip.peak = 0;
+        strip.meter.style.setProperty("--vu", "0");
+        strip.meter.style.setProperty("--peak", "0");
+    }
+
+    function animateMeters(now) {
+        const dt = Math.min(0.1, (now - lastMeterTime) / 1000);
+        lastMeterTime = now;
+        let active = false;
+        for (const strip of strips) {
+            if (strip.el.hidden) continue;
+            const shown = Math.max(strip.vuTarget, strip.vuShown - METER_FALL_PER_SEC * dt);
+            let peak = strip.peak;
+            if (shown >= peak) {
+                peak = shown;
+                strip.peakUntil = now + PEAK_HOLD_MS;
+            } else if (now > strip.peakUntil) {
+                peak = Math.max(shown, peak - PEAK_FALL_PER_SEC * dt);
+            }
+            if (shown !== strip.vuShown) strip.meter.style.setProperty("--vu", shown.toFixed(4));
+            if (peak !== strip.peak) strip.meter.style.setProperty("--peak", peak.toFixed(4));
+            strip.vuShown = shown;
+            strip.peak = peak;
+            if (shown > 0 || peak > 0) active = true;
+        }
+        // Stop animating once everything is silent; setMeterTarget restarts it.
+        meterFrame = active ? requestAnimationFrame(animateMeters) : null;
+    }
+
+    // ---------- Mute / solo ----------
+    // Like faders, these only work while unlocked. The button shows REAPER's
+    // reported state; a dashed outline marks a request awaiting feedback.
+    const TOGGLE_PENDING_MS = 1500;   // give up waiting for REAPER feedback after this
+
+    function renderToggles(strip, track) {
+        strip.muted = !!track.muted;
+        strip.soloed = !!track.soloed;
+        strip.el.classList.toggle("muted", strip.muted);
+        for (const [btn, on] of [[strip.muteBtn, strip.muted], [strip.soloBtn, strip.soloed]]) {
+            if (btn.dataset.want !== undefined && (btn.dataset.want === "true") === on) {
+                clearPending(btn);
+            }
+            btn.setAttribute("aria-pressed", String(on));
+        }
+    }
+
+    function clearPending(btn) {
+        clearTimeout(btn._pendingTimer);
+        delete btn.dataset.want;
+        btn.classList.remove("pending");
+    }
+
+    function attachToggleHandlers(strip) {
+        const bind = (btn, kind, current) => {
+            btn.addEventListener("click", () => {
+                if (!unlocked) {
+                    nudgeLock();
+                    return;
+                }
+                bumpRelock();
+                const want = !current();
+                clearPending(btn);
+                btn.dataset.want = String(want);
+                btn.classList.add("pending");
+                btn._pendingTimer = setTimeout(() => clearPending(btn), TOGGLE_PENDING_MS);
+                postJson(`/api/mixer/tracks/${strip.slot}/${kind}`, {value: want});
+            });
+            btn.addEventListener("contextmenu", (e) => e.preventDefault());
+        };
+        bind(strip.muteBtn, "mute", () => strip.muted);
+        bind(strip.soloBtn, "solo", () => strip.soloed);
+    }
+
+    async function postJson(url, body) {
+        try {
+            const res = await fetch(url, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify(body),
+            });
+            if (!res.ok) console.warn(`${url} rejected:`, res.status);
+        } catch (err) {
+            console.warn(`${url} failed:`, err);
+        }
     }
 
     // ---------- Lock (mistake prevention) ----------

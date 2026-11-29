@@ -7,7 +7,7 @@ description = "Asynchronous Rust daemon bridging an Arduino hardware controller 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-serial = "5.4"
-tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-stream = { version = "0.1.19", features = ["sync", "time"] }
 rosc = "0.11.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

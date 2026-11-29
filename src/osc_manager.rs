@@ -108,6 +108,13 @@ pub struct TrackState {
     pub volume: f32,
     /// Human-readable volume, e.g. `"-3.20dB"` (`/track/@/volume/str`).
     pub volume_str: String,
+    /// `/track/@/mute`.
+    pub muted: bool,
+    /// `/track/@/solo`.
+    pub soloed: bool,
+    /// Peak meter level as a normalized meter position in `0.0..=1.0`
+    /// (`/track/@/vu`). REAPER's OSC surface has no loudness (LUFS) feedback.
+    pub vu: f32,
 }
 
 /// The currently selected bank of tracks, indexed by bank slot (0-based).
@@ -170,6 +177,16 @@ pub enum MixerCommand {
         slot: usize,
         value: f32,
     },
+    /// Mute or unmute bank slot `slot` (1-based).
+    SetMute {
+        slot: usize,
+        muted: bool,
+    },
+    /// Solo or unsolo bank slot `slot` (1-based).
+    SetSolo {
+        slot: usize,
+        soloed: bool,
+    },
 }
 
 impl MixerCommand {
@@ -185,6 +202,14 @@ impl MixerCommand {
                 format!("/track/{slot}/volume"),
                 vec![OscType::Float(value.clamp(0.0, 1.0))],
             ),
+            MixerCommand::SetMute { slot, muted } => (
+                format!("/track/{slot}/mute"),
+                vec![OscType::Float(if muted { 1.0 } else { 0.0 })],
+            ),
+            MixerCommand::SetSolo { slot, soloed } => (
+                format!("/track/{slot}/solo"),
+                vec![OscType::Float(if soloed { 1.0 } else { 0.0 })],
+            ),
         };
         OscMessage { addr, args }
     }
@@ -198,6 +223,9 @@ enum TrackUpdate {
     Number(usize, String),
     Volume(usize, f32),
     VolumeStr(usize, String),
+    Mute(usize, bool),
+    Solo(usize, bool),
+    Vu(usize, f32),
 }
 
 fn parse_track_update(msg: &OscMessage) -> Option<TrackUpdate> {
@@ -216,6 +244,19 @@ fn parse_track_update(msg: &OscMessage) -> Option<TrackUpdate> {
         ("volume", OscType::Float(v)) if v.is_finite() => {
             Some(TrackUpdate::Volume(slot, v.clamp(0.0, 1.0)))
         }
+        ("vu", OscType::Float(v)) if v.is_finite() => Some(TrackUpdate::Vu(slot, v.clamp(0.0, 1.0))),
+        ("mute", arg) => osc_bool(arg).map(|b| TrackUpdate::Mute(slot, b)),
+        ("solo", arg) => osc_bool(arg).map(|b| TrackUpdate::Solo(slot, b)),
+        _ => None,
+    }
+}
+
+/// Reads a REAPER binary (`b`) feedback value: any positive number is on.
+fn osc_bool(arg: &OscType) -> Option<bool> {
+    match *arg {
+        OscType::Float(v) if v.is_finite() => Some(v > 0.0),
+        OscType::Int(v) => Some(v > 0),
+        OscType::Bool(b) => Some(b),
         _ => None,
     }
 }
@@ -234,6 +275,9 @@ fn apply_track_update(state: &mut MixerState, update: TrackUpdate) -> bool {
         TrackUpdate::Number(i, v) => set(&mut state.tracks[i].number, v),
         TrackUpdate::Volume(i, v) => set(&mut state.tracks[i].volume, v),
         TrackUpdate::VolumeStr(i, v) => set(&mut state.tracks[i].volume_str, v),
+        TrackUpdate::Mute(i, v) => set(&mut state.tracks[i].muted, v),
+        TrackUpdate::Solo(i, v) => set(&mut state.tracks[i].soloed, v),
+        TrackUpdate::Vu(i, v) => set(&mut state.tracks[i].vu, v),
     }
 }
 
@@ -393,7 +437,7 @@ pub async fn run_mixer_outbound(
 /// - `/stop` (with a positive float arg) marks the transport as stopped and
 ///   emits [`TransportState::Stopped`] on `state_tx` and updates display state.
 ///
-/// - `/track/<slot>/{name,number/str,volume,volume/str}` update the
+/// - `/track/<slot>/{name,number/str,volume,volume/str,mute,solo,vu}` update the
 ///   current bank's [`MixerState`].
 /// - `/project/tracks` (JSON string) replaces the project's [`TrackList`].
 ///
@@ -765,12 +809,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_mute_solo_and_vu_feedback() {
+        assert_eq!(
+            parse_track_update(&msg("/track/1/mute", OscType::Float(1.0))),
+            Some(TrackUpdate::Mute(0, true))
+        );
+        assert_eq!(
+            parse_track_update(&msg("/track/2/mute", OscType::Int(0))),
+            Some(TrackUpdate::Mute(1, false))
+        );
+        assert_eq!(
+            parse_track_update(&msg("/track/8/solo", OscType::Float(1.0))),
+            Some(TrackUpdate::Solo(7, true))
+        );
+        assert_eq!(
+            parse_track_update(&msg("/track/3/vu", OscType::Float(0.42))),
+            Some(TrackUpdate::Vu(2, 0.42))
+        );
+        assert_eq!(
+            parse_track_update(&msg("/track/3/vu", OscType::Float(1.7))),
+            Some(TrackUpdate::Vu(2, 1.0))
+        );
+    }
+
+    #[test]
+    fn mute_and_solo_commands_map_to_reaper_osc() {
+        assert_eq!(
+            MixerCommand::SetMute { slot: 2, muted: true }.to_osc(),
+            msg("/track/2/mute", OscType::Float(1.0))
+        );
+        assert_eq!(
+            MixerCommand::SetMute { slot: 2, muted: false }.to_osc(),
+            msg("/track/2/mute", OscType::Float(0.0))
+        );
+        assert_eq!(
+            MixerCommand::SetSolo { slot: 8, soloed: true }.to_osc(),
+            msg("/track/8/solo", OscType::Float(1.0))
+        );
+        assert_eq!(
+            MixerCommand::SetSolo { slot: 8, soloed: false }.to_osc(),
+            msg("/track/8/solo", OscType::Float(0.0))
+        );
+    }
+
+    #[test]
     fn ignores_unsupported_or_out_of_bank_track_feedback() {
         for m in [
             msg("/track/0/name", OscType::String("x".into())),
             msg("/track/9/name", OscType::String("x".into())),
             msg("/track/name", OscType::String("x".into())),
-            msg("/track/1/vu", OscType::Float(0.3)),
+            msg("/track/1/pan", OscType::Float(0.3)),
+            msg("/track/1/vu", OscType::Float(f32::NAN)),
+            msg("/track/1/mute", OscType::String("on".into())),
             msg("/track/1/volume", OscType::String("loud".into())),
             msg("/track/1/volume", OscType::Float(f32::NAN)),
             msg("/track/x/name", OscType::String("x".into())),
@@ -1110,6 +1200,7 @@ mod tests {
                     number: "9".into(),
                     volume: 0.5,
                     volume_str: "-6.00dB".into(),
+                    ..TrackState::default()
                 }
             );
             assert_eq!(state.tracks[2].name, "_Click");
