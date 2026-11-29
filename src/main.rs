@@ -16,6 +16,9 @@
 //! - `main` wires everything together with `mpsc` channels (commands up,
 //!   transport state events down, translated to serial bytes) and drives
 //!   graceful shutdown via `Ctrl+C`.
+//! - [`web_server`] serves the stage monitor (`/`), the mixer view
+//!   (`/mixer`) and the read-only project track overview (`/tracks`), streams state over SSE, and relays mixer commands (fader
+//!   moves, bank changes) to [`osc_manager::run_mixer_outbound`].
 //!
 //! Command-line flags can disable parts of the program: `--no-arduino`
 //! skips the Arduino manager (and the tasks that only exist to serve it),
@@ -43,6 +46,10 @@ const SERIAL_CHANNEL_CAPACITY: usize = 32;
 /// Capacity of the channel carrying domain-level `TransportState` events
 /// from the OSC inbound task to the Arduino state bridge.
 const TRANSPORT_STATE_CHANNEL_CAPACITY: usize = 32;
+
+/// Capacity of the channel carrying mixer commands (fader moves, bank
+/// changes) from the web UI to the OSC mixer outbound task.
+const MIXER_COMMAND_CHANNEL_CAPACITY: usize = 64;
 
 const USAGE: &str = "Usage: arduino-osc-bridge [OPTIONS]
 
@@ -107,6 +114,8 @@ async fn main() {
     let (state_tx, state_rx) =
         mpsc::channel::<osc_manager::TransportState>(TRANSPORT_STATE_CHANNEL_CAPACITY);
     let (display_tx, display_rx) = watch::channel(osc_manager::ProjectState::default());
+    let (mixer_tx, mixer_rx) = watch::channel(osc_manager::MixerState::default());
+    let (tracks_tx, tracks_rx) = watch::channel(osc_manager::TrackList::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let play_state = osc_manager::new_play_state();
 
@@ -141,11 +150,28 @@ async fn main() {
         play_state,
         state_tx,
         display_tx,
+        mixer_tx,
+        tracks_tx,
         shutdown_rx.clone(),
     ));
 
     if options.web_server {
-        tokio::spawn(web_server::run_web_server(shutdown_rx.clone(), display_rx));
+        let (mixer_cmd_tx, mixer_cmd_rx) =
+            mpsc::channel::<osc_manager::MixerCommand>(MIXER_COMMAND_CHANNEL_CAPACITY);
+        tokio::spawn(osc_manager::run_mixer_outbound(
+            mixer_cmd_rx,
+            reaper_addr,
+            shutdown_rx.clone(),
+        ));
+        tokio::spawn(web_server::run_web_server(
+            shutdown_rx.clone(),
+            web_server::AppState {
+                display_rx,
+                mixer_rx,
+                tracks_rx,
+                mixer_cmd_tx,
+            },
+        ));
     } else {
         info!("Web server disabled");
     }

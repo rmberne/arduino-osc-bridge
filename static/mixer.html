@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Mixer</title>
+    <style>
+        :root {
+            --bg: #000;
+            --panel: #18181b;
+            --panel-2: #27272a;
+            --text: #fafafa;
+            --muted: #a1a1aa;
+            --dim: #71717a;
+            --accent: #16a34a;
+            --warn: #f59e0b;
+            --danger: #dc2626;
+            --cap-h: clamp(2.25rem, 7vh, 3.5rem);
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            margin: 0;
+            height: 100%;
+            overflow: hidden;
+            overscroll-behavior: none;
+        }
+
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: system-ui, sans-serif;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            height: 100dvh;
+            padding: clamp(0.5rem, 1.5vw, 1rem);
+            gap: clamp(0.5rem, 1.5vh, 1rem);
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        button {
+            font: inherit;
+            color: inherit;
+            border: 0;
+            cursor: pointer;
+        }
+
+        /* ---------- Header ---------- */
+
+        header {
+            display: flex;
+            align-items: center;
+            gap: clamp(0.5rem, 1.5vw, 1rem);
+            flex-wrap: nowrap;
+        }
+
+        .project {
+            flex: 1 1 auto;
+            min-width: 0;
+            font-size: clamp(1rem, 2.2vw, 1.5rem);
+            font-weight: 700;
+            color: var(--muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .conn {
+            width: 0.75rem;
+            height: 0.75rem;
+            border-radius: 50%;
+            background: var(--danger);
+            flex: none;
+        }
+
+        .conn.ok {
+            background: var(--accent);
+        }
+
+        /* View switcher, shared look with /tracks */
+        .views {
+            display: flex;
+            flex: none;
+            background: var(--panel-2);
+            border-radius: 8px;
+            padding: 3px;
+            gap: 3px;
+        }
+
+        .views a {
+            color: var(--muted);
+            text-decoration: none;
+            font-weight: 700;
+            font-size: clamp(0.85rem, 1.5vw, 1rem);
+            padding: 0.4rem 0.8rem;
+            border-radius: 6px;
+        }
+
+        .views a[aria-current="page"] {
+            background: var(--text);
+            color: #000;
+        }
+
+        .bank {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            flex: none;
+        }
+
+        .bank button {
+            background: var(--panel-2);
+            border-radius: 8px;
+            padding: 0.5rem 0.9rem;
+            font-size: clamp(0.9rem, 1.6vw, 1.1rem);
+            font-weight: 700;
+        }
+
+        .bank button:active {
+            background: #3f3f46;
+        }
+
+        .bank-label {
+            min-width: 7.5em;
+            text-align: center;
+            font-variant-numeric: tabular-nums;
+            color: var(--muted);
+            font-size: clamp(0.85rem, 1.5vw, 1rem);
+        }
+
+        .lock {
+            position: relative;
+            overflow: hidden;
+            flex: none;
+            min-width: 11.5em;
+            padding: 0.5rem 0.9rem;
+            border-radius: 8px;
+            background: var(--panel-2);
+            font-size: clamp(0.85rem, 1.5vw, 1rem);
+            font-weight: 700;
+            touch-action: none;
+        }
+
+        .lock .progress {
+            position: absolute;
+            inset: 0;
+            width: 0;
+            background: var(--warn);
+            opacity: 0.45;
+        }
+
+        .lock.holding .progress {
+            width: 100%;
+            transition: width var(--hold-ms) linear;
+        }
+
+        .lock span {
+            position: relative;
+        }
+
+        .lock.nudge {
+            animation: nudge 0.4s;
+        }
+
+        @keyframes nudge {
+            0%, 100% { transform: translateX(0); }
+            25% { transform: translateX(-4px); }
+            75% { transform: translateX(4px); }
+        }
+
+        body.unlocked .lock {
+            background: var(--warn);
+            color: #000;
+        }
+
+        body.unlocked {
+            box-shadow: inset 0 0 0 3px var(--warn);
+        }
+
+        /* ---------- Strips ---------- */
+
+        main {
+            flex: 1 1 auto;
+            min-height: 0;
+            display: flex;
+            justify-content: center;
+            gap: clamp(0.25rem, 1vw, 0.75rem);
+        }
+
+        .empty {
+            align-self: center;
+            color: var(--dim);
+            font-size: clamp(1rem, 2.5vw, 1.5rem);
+        }
+
+        .strip {
+            flex: 1 1 0;
+            min-width: 0;
+            max-width: 9rem;
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            gap: 0.5rem;
+            background: var(--panel);
+            border-radius: 10px;
+            padding: 0.5rem 0.4rem;
+        }
+
+        .strip[hidden] {
+            display: none;
+        }
+
+        .db {
+            text-align: center;
+            font-variant-numeric: tabular-nums;
+            font-size: clamp(0.75rem, 1.4vw, 1rem);
+            font-weight: 700;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .fader {
+            position: relative;
+            flex: 1 1 auto;
+            min-height: 0;
+            margin: 0 auto;
+            width: 100%;
+            max-width: 4.5rem;
+        }
+
+        /* Slot rail; clicking it does nothing on purpose (no jump-to-position). */
+        .rail {
+            position: absolute;
+            left: 50%;
+            top: calc(var(--cap-h) / 2);
+            bottom: calc(var(--cap-h) / 2);
+            width: 6px;
+            transform: translateX(-50%);
+            border-radius: 3px;
+            background: #09090b;
+            box-shadow: inset 0 0 0 1px #3f3f46;
+        }
+
+        .level {
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            height: calc(var(--pos) * 100%);
+            border-radius: 3px;
+            background: var(--dim);
+        }
+
+        body.unlocked .level {
+            background: var(--warn);
+        }
+
+        .cap {
+            position: absolute;
+            left: 0;
+            right: 0;
+            height: var(--cap-h);
+            bottom: calc(var(--pos) * (100% - var(--cap-h)));
+            border-radius: 6px;
+            background: linear-gradient(#52525b, #3f3f46 45%, #18181b 50%, #3f3f46 55%, #52525b);
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+            touch-action: none;
+            cursor: not-allowed;
+            opacity: 0.6;
+        }
+
+        body.unlocked .cap {
+            cursor: grab;
+            opacity: 1;
+            outline: 2px solid var(--warn);
+        }
+
+        .cap.dragging {
+            cursor: grabbing !important;
+            outline-color: #fff !important;
+        }
+
+        .label {
+            text-align: center;
+            min-width: 0;
+        }
+
+        .num {
+            color: var(--dim);
+            font-size: clamp(0.7rem, 1.2vw, 0.85rem);
+            font-variant-numeric: tabular-nums;
+        }
+
+        .name {
+            font-size: clamp(0.8rem, 1.5vw, 1.05rem);
+            font-weight: 700;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        /* ---------- Landscape only ---------- */
+
+        .rotate {
+            display: none;
+            position: fixed;
+            inset: 0;
+            z-index: 10;
+            background: var(--bg);
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 2rem;
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: var(--muted);
+        }
+
+        @media (orientation: portrait) {
+            .rotate {
+                display: flex;
+            }
+        }
+    </style>
+</head>
+<body>
+<header>
+    <div id="conn" class="conn" title="Disconnected"></div>
+    <div id="project-name" class="project">Connecting...</div>
+    <nav class="views" aria-label="Views">
+        <a href="/tracks">Tracks</a>
+        <a href="/mixer" aria-current="page">Mixer</a>
+    </nav>
+    <div class="bank">
+        <button id="bank-prev" type="button" aria-label="Previous bank">&#9664; Bank</button>
+        <div id="bank-label" class="bank-label">&ndash;</div>
+        <button id="bank-next" type="button" aria-label="Next bank">Bank &#9654;</button>
+    </div>
+    <button id="lock" class="lock" type="button">
+        <div class="progress"></div>
+        <span id="lock-text">&#128274; Hold to unlock</span>
+    </button>
+</header>
+
+<main id="strips"></main>
+
+<div class="rotate">Rotate your device to landscape to use the mixer.</div>
+
+<script>
+    // ---------- Safety settings ----------
+    const HOLD_TO_UNLOCK_MS = 1000;   // press-and-hold duration to unlock faders
+    const AUTO_RELOCK_MS = 15000;     // relock after this long without fader activity
+    const DRAG_DEADZONE_PX = 6;       // movement ignored until the cap is dragged this far
+    const FINE_FACTOR = 0.25;         // Shift/Alt while dragging = fine control
+    const ECHO_GUARD_MS = 600;        // ignore server volume for a slot right after releasing it
+    const BANK_SIZE = 8;
+
+    const elStrips = document.getElementById("strips");
+    const elProject = document.getElementById("project-name");
+    const elConn = document.getElementById("conn");
+    const elBankLabel = document.getElementById("bank-label");
+    const elLock = document.getElementById("lock");
+    const elLockText = document.getElementById("lock-text");
+
+    document.documentElement.style.setProperty("--hold-ms", `${HOLD_TO_UNLOCK_MS}ms`);
+
+    // ---------- Strips ----------
+    // One strip per bank slot, built once and updated in place.
+    const strips = [];
+    const elEmpty = document.createElement("div");
+    elEmpty.className = "empty";
+    elEmpty.textContent = "No tracks in this bank";
+
+    for (let slot = 1; slot <= BANK_SIZE; slot++) {
+        const el = document.createElement("section");
+        el.className = "strip";
+        el.hidden = true;
+        el.innerHTML = `
+            <div class="db">&ndash;</div>
+            <div class="fader" style="--pos: 0">
+                <div class="rail"><div class="level"></div></div>
+                <div class="cap"></div>
+            </div>
+            <div class="label"><div class="num"></div><div class="name"></div></div>`;
+        const strip = {
+            slot,
+            el,
+            db: el.querySelector(".db"),
+            fader: el.querySelector(".fader"),
+            cap: el.querySelector(".cap"),
+            num: el.querySelector(".num"),
+            name: el.querySelector(".name"),
+            volume: 0,          // local fader position (normalized 0..1)
+            dragging: false,
+            guardUntil: 0,      // ignore server volume until this timestamp
+            inFlight: false,    // a volume request is pending
+            pending: null,      // latest value waiting to be sent
+        };
+        attachFaderHandlers(strip);
+        strips.push(strip);
+        elStrips.appendChild(el);
+    }
+    elStrips.appendChild(elEmpty);
+
+    function setFaderPosition(strip, value) {
+        strip.volume = value;
+        strip.fader.style.setProperty("--pos", value.toFixed(4));
+    }
+
+    function isVisibleTrack(track) {
+        if (track.name.startsWith("_")) return false;      // hidden by convention
+        return track.name !== "" || track.number !== "";    // empty bank slot
+    }
+
+    function renderMixer(state) {
+        let visible = 0;
+        const numbers = [];
+        for (const track of state.tracks) {
+            const strip = strips[track.slot - 1];
+            if (!strip) continue;
+
+            const n = parseInt(track.number, 10);
+            if (!Number.isNaN(n)) numbers.push(n);
+
+            const show = isVisibleTrack(track);
+            strip.el.hidden = !show;
+            if (!show) continue;
+            visible++;
+
+            strip.num.textContent = track.number ? `#${track.number}` : "";
+            strip.name.textContent = track.name || `Track ${track.number}`;
+            strip.name.title = strip.name.textContent;
+            strip.db.textContent = track.volume_str || "–";
+
+            // Don't fight the user's hand (or a stale echo right after release).
+            if (!strip.dragging && performance.now() >= strip.guardUntil) {
+                setFaderPosition(strip, track.volume);
+            }
+        }
+        elEmpty.hidden = visible > 0;
+        elBankLabel.textContent = numbers.length
+            ? `Tracks ${Math.min(...numbers)}–${Math.max(...numbers)}`
+            : "–";
+    }
+
+    // ---------- Lock (mistake prevention) ----------
+    let unlocked = false;
+    let holdTimer = null;
+    let relockTimer = null;
+    let relockDeadline = 0;
+    let countdownTimer = null;
+
+    function setUnlocked(value) {
+        unlocked = value;
+        document.body.classList.toggle("unlocked", value);
+        clearTimeout(relockTimer);
+        clearInterval(countdownTimer);
+        if (value) {
+            bumpRelock();
+            countdownTimer = setInterval(updateLockText, 250);
+        } else {
+            for (const strip of strips) endDrag(strip);
+        }
+        updateLockText();
+    }
+
+    function bumpRelock() {
+        if (!unlocked) return;
+        clearTimeout(relockTimer);
+        relockDeadline = performance.now() + AUTO_RELOCK_MS;
+        relockTimer = setTimeout(() => {
+            // Never yank control mid-move; relock once the drag ends.
+            if (strips.some((s) => s.dragging)) bumpRelock();
+            else setUnlocked(false);
+        }, AUTO_RELOCK_MS);
+    }
+
+    function updateLockText() {
+        if (unlocked) {
+            const secs = Math.max(0, Math.ceil((relockDeadline - performance.now()) / 1000));
+            elLockText.textContent = `🔓 Unlocked · ${secs}s · tap to lock`;
+        } else {
+            elLockText.textContent = "🔒 Hold to unlock";
+        }
+    }
+
+    function cancelHold() {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+        elLock.classList.remove("holding");
+    }
+
+    elLock.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        if (unlocked) {
+            setUnlocked(false);  // locking is always one tap
+            return;
+        }
+        if (!connected) {
+            nudgeLock();
+            return;
+        }
+        elLock.setPointerCapture(e.pointerId);
+        elLock.classList.add("holding");
+        holdTimer = setTimeout(() => {
+            cancelHold();
+            setUnlocked(true);
+        }, HOLD_TO_UNLOCK_MS);
+    });
+    elLock.addEventListener("pointerup", cancelHold);
+    elLock.addEventListener("pointercancel", cancelHold);
+    elLock.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    function nudgeLock() {
+        elLock.classList.remove("nudge");
+        void elLock.offsetWidth; // restart animation
+        elLock.classList.add("nudge");
+    }
+
+    // Lock whenever the page is backgrounded.
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) setUnlocked(false);
+    });
+
+    // ---------- Fader interaction ----------
+    function attachFaderHandlers(strip) {
+        const cap = strip.cap;
+        let startY = 0;
+        let startValue = 0;
+        let lastY = 0;
+        let armed = false;      // pointer down, dead-zone not yet exceeded
+        let pointerId = null;
+
+        cap.addEventListener("pointerdown", (e) => {
+            e.preventDefault();
+            if (!unlocked) {
+                nudgeLock();
+                return;
+            }
+            if (pointerId !== null) return; // ignore a second finger
+            pointerId = e.pointerId;
+            cap.setPointerCapture(e.pointerId);
+            startY = lastY = e.clientY;
+            startValue = strip.volume;
+            armed = true;
+            bumpRelock();
+        });
+
+        cap.addEventListener("pointermove", (e) => {
+            if (e.pointerId !== pointerId || !unlocked) return;
+            if (armed) {
+                if (Math.abs(e.clientY - startY) < DRAG_DEADZONE_PX) return;
+                armed = false;
+                strip.dragging = true;
+                cap.classList.add("dragging");
+                startY = lastY = e.clientY; // start moving from here, no jump
+            }
+            if (!strip.dragging) return;
+
+            // Relative movement: the value follows the hand, never jumps.
+            const travel = strip.fader.clientHeight - cap.offsetHeight;
+            if (travel <= 0) return;
+            const factor = e.shiftKey || e.altKey ? FINE_FACTOR : 1;
+            startValue += ((lastY - e.clientY) / travel) * factor;
+            lastY = e.clientY;
+            const value = Math.min(1, Math.max(0, startValue));
+            startValue = value;
+
+            setFaderPosition(strip, value);
+            queueVolume(strip, value);
+            bumpRelock();
+        });
+
+        const release = (e) => {
+            if (e.pointerId !== pointerId) return;
+            pointerId = null;
+            armed = false;
+            endDrag(strip);
+        };
+        cap.addEventListener("pointerup", release);
+        cap.addEventListener("pointercancel", release);
+        cap.addEventListener("lostpointercapture", release);
+        cap.addEventListener("contextmenu", (e) => e.preventDefault());
+
+        strip.resetPointer = () => {
+            pointerId = null;
+            armed = false;
+        };
+    }
+
+    function endDrag(strip) {
+        if (strip.resetPointer) strip.resetPointer();
+        if (!strip.dragging) return;
+        strip.dragging = false;
+        strip.cap.classList.remove("dragging");
+        strip.guardUntil = performance.now() + ECHO_GUARD_MS;
+    }
+
+    // At most one request in flight per fader; the newest value always wins
+    // and the final position is always sent.
+    function queueVolume(strip, value) {
+        strip.pending = value;
+        if (!strip.inFlight) flushVolume(strip);
+    }
+
+    async function flushVolume(strip) {
+        while (strip.pending !== null) {
+            const value = strip.pending;
+            strip.pending = null;
+            strip.inFlight = true;
+            try {
+                const res = await fetch(`/api/mixer/tracks/${strip.slot}/volume`, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({value}),
+                });
+                if (!res.ok) console.warn("Volume request rejected:", res.status);
+            } catch (err) {
+                console.warn("Volume request failed:", err);
+            } finally {
+                strip.inFlight = false;
+            }
+        }
+    }
+
+    // ---------- Bank navigation ----------
+    async function post(url) {
+        try {
+            const res = await fetch(url, {method: "POST"});
+            if (!res.ok) console.warn(`${url} rejected:`, res.status);
+        } catch (err) {
+            console.warn(`${url} failed:`, err);
+        }
+    }
+
+    document.getElementById("bank-prev").addEventListener("click", () => {
+        setUnlocked(false); // new tracks under the faders: require a fresh unlock
+        post("/api/mixer/bank/prev");
+    });
+    document.getElementById("bank-next").addEventListener("click", () => {
+        setUnlocked(false);
+        post("/api/mixer/bank/next");
+    });
+
+    // ---------- Server events ----------
+    let connected = false;
+
+    function setConnected(value) {
+        connected = value;
+        elConn.classList.toggle("ok", value);
+        elConn.title = value ? "Connected" : "Disconnected";
+        if (!value) setUnlocked(false);
+    }
+
+    const mixerEvents = new EventSource("/mixer/events");
+    mixerEvents.onopen = () => {
+        setConnected(true);
+        // Ask Reaper to re-send the current bank so we start from fresh state.
+        post("/api/mixer/refresh");
+    };
+    mixerEvents.onmessage = (event) => {
+        try {
+            renderMixer(JSON.parse(event.data));
+        } catch (err) {
+            console.error("Failed to parse mixer SSE payload:", err);
+        }
+    };
+    mixerEvents.onerror = () => setConnected(false);
+
+    const projectEvents = new EventSource("/events");
+    projectEvents.onmessage = (event) => {
+        try {
+            const data = JSON.parse(event.data);
+            elProject.textContent = data.name || "Untitled Project";
+        } catch (err) {
+            console.error("Failed to parse project SSE payload:", err);
+        }
+    };
+
+    updateLockText();
+</script>
+</body>
+</html>

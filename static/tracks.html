@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tracks</title>
+    <style>
+        :root {
+            --bg: #000;
+            --panel: #18181b;
+            --panel-2: #27272a;
+            --line: #27272a;
+            --text: #fafafa;
+            --muted: #a1a1aa;
+            --dim: #71717a;
+            --accent: #16a34a;
+            --warn: #f59e0b;
+            --danger: #dc2626;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            min-height: 100dvh;
+            background: var(--bg);
+            color: var(--text);
+            font-family: system-ui, sans-serif;
+            padding: clamp(0.5rem, 1.5vw, 1rem);
+        }
+
+        /* ---------- Header ---------- */
+
+        header {
+            position: sticky;
+            top: 0;
+            z-index: 1;
+            display: flex;
+            align-items: center;
+            gap: clamp(0.5rem, 1.5vw, 1rem);
+            padding-bottom: clamp(0.5rem, 1.5vh, 1rem);
+            background: var(--bg);
+        }
+
+        .conn {
+            width: 0.75rem;
+            height: 0.75rem;
+            border-radius: 50%;
+            background: var(--danger);
+            flex: none;
+        }
+
+        .conn.ok {
+            background: var(--accent);
+        }
+
+        .project {
+            flex: 1 1 auto;
+            min-width: 0;
+            font-size: clamp(1rem, 2.2vw, 1.5rem);
+            font-weight: 700;
+            color: var(--muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .summary {
+            flex: none;
+            color: var(--muted);
+            font-size: clamp(0.85rem, 1.5vw, 1rem);
+            font-variant-numeric: tabular-nums;
+        }
+
+        /* View switcher, shared look with /mixer */
+        .views {
+            display: flex;
+            flex: none;
+            background: var(--panel-2);
+            border-radius: 8px;
+            padding: 3px;
+            gap: 3px;
+        }
+
+        .views a {
+            color: var(--muted);
+            text-decoration: none;
+            font-weight: 700;
+            font-size: clamp(0.85rem, 1.5vw, 1rem);
+            padding: 0.4rem 0.8rem;
+            border-radius: 6px;
+        }
+
+        .views a[aria-current="page"] {
+            background: var(--text);
+            color: #000;
+        }
+
+        /* ---------- Track table ---------- */
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: clamp(0.9rem, 1.6vw, 1.15rem);
+        }
+
+        th {
+            text-align: left;
+            font-size: 0.75em;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--dim);
+            padding: 0.4rem 0.6rem;
+            border-bottom: 1px solid var(--line);
+        }
+
+        td {
+            padding: 0.55rem 0.6rem;
+            border-bottom: 1px solid var(--line);
+            vertical-align: middle;
+        }
+
+        tr.muted td {
+            color: var(--dim);
+        }
+
+        .num, .vol, .bank {
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+
+        .num {
+            width: 1%;
+            color: var(--dim);
+            text-align: right;
+        }
+
+        .name {
+            font-weight: 700;
+            border-left: 6px solid transparent;
+        }
+
+        .name .inner {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            padding-left: calc(var(--depth, 0) * 1.5rem);
+            min-width: 0;
+        }
+
+        .name .label {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        tr.folder .name {
+            color: var(--text);
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }
+
+        .folder-icon {
+            color: var(--dim);
+            font-size: 0.8em;
+            flex: none;
+        }
+
+        .chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.3rem;
+        }
+
+        .chip {
+            font-size: 0.8em;
+            font-weight: 700;
+            padding: 0.15rem 0.45rem;
+            border-radius: 4px;
+            background: var(--panel-2);
+            color: var(--text);
+            white-space: nowrap;
+        }
+
+        .chip.master {
+            color: var(--muted);
+        }
+
+        .chip.mute {
+            background: var(--warn);
+            color: #000;
+        }
+
+        .none {
+            color: var(--dim);
+        }
+
+        .vol, .bank {
+            width: 1%;
+            text-align: right;
+        }
+
+        .bank {
+            color: var(--dim);
+        }
+
+        .message {
+            margin: 3rem auto;
+            max-width: 36rem;
+            text-align: center;
+            color: var(--dim);
+            font-size: clamp(1rem, 2.2vw, 1.3rem);
+            line-height: 1.5;
+        }
+
+        .message code {
+            color: var(--muted);
+        }
+
+        /* Narrow screens: drop secondary columns. */
+        @media (max-width: 640px) {
+            .bank, .vol {
+                display: none;
+            }
+        }
+    </style>
+</head>
+<body>
+<header>
+    <div id="conn" class="conn" title="Disconnected"></div>
+    <div id="project-name" class="project">Connecting...</div>
+    <div id="summary" class="summary"></div>
+    <nav class="views" aria-label="Views">
+        <a href="/tracks" aria-current="page">Tracks</a>
+        <a href="/mixer">Mixer</a>
+    </nav>
+</header>
+
+<main>
+    <table id="table" hidden>
+        <thead>
+        <tr>
+            <th class="num">#</th>
+            <th>Track</th>
+            <th>Outputs</th>
+            <th>Status</th>
+            <th class="vol">Volume</th>
+            <th class="bank">Bank</th>
+        </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+    </table>
+    <div id="message" class="message">
+        Waiting for the track list from REAPER&hellip;<br>
+        Make sure <code>send_project_tracks.lua</code> is running.
+    </div>
+</main>
+
+<script>
+    // Read-only overview: this page never sends anything to REAPER.
+    const BANK_SIZE = 8; // must match the mixer view / REAPER's OSC bank size
+
+    const elConn = document.getElementById("conn");
+    const elProject = document.getElementById("project-name");
+    const elSummary = document.getElementById("summary");
+    const elTable = document.getElementById("table");
+    const elRows = document.getElementById("rows");
+    const elMessage = document.getElementById("message");
+
+    const isHidden = (track) => track.name.startsWith("_");
+    const isColor = (c) => typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c);
+
+    function formatOutputs(output) {
+        const {first, count} = output;
+        if (count <= 1) return `${first}`;
+        if (count === 2) return `${first}/${first + 1}`;
+        return `${first}–${first + count - 1}`;
+    }
+
+    function formatVolume(db) {
+        if (db === null || db === undefined) return "-inf dB";
+        const rounded = Math.round(db * 10) / 10;
+        return `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)} dB`;
+    }
+
+    function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text; // never innerHTML: names come from REAPER
+        return node;
+    }
+
+    /**
+     * Hides `_` tracks while keeping indentation meaningful: a track's depth
+     * counts only its *visible* folder ancestors.
+     */
+    function visibleTracks(tracks) {
+        const ancestors = []; // stack of {depth, visible} for open folders
+        const result = [];
+        for (const track of tracks) {
+            while (ancestors.length && ancestors[ancestors.length - 1].depth >= track.depth) {
+                ancestors.pop();
+            }
+            const visible = !isHidden(track);
+            if (visible) {
+                const depth = ancestors.filter((a) => a.visible).length;
+                result.push({...track, visibleDepth: depth});
+            }
+            if (track.is_folder) ancestors.push({depth: track.depth, visible});
+        }
+        return result;
+    }
+
+    function renderRow(track) {
+        const tr = el("tr");
+        if (track.muted) tr.classList.add("muted");
+        if (track.is_folder) tr.classList.add("folder");
+
+        tr.appendChild(el("td", "num", track.number));
+
+        const name = el("td", "name");
+        if (isColor(track.color)) name.style.borderLeftColor = track.color;
+        const inner = el("div", "inner");
+        inner.style.setProperty("--depth", track.visibleDepth);
+        if (track.is_folder) inner.appendChild(el("span", "folder-icon", "▾"));
+        const label = el("span", "label", track.name || `Track ${track.number}`);
+        label.title = label.textContent;
+        inner.appendChild(label);
+        name.appendChild(inner);
+        tr.appendChild(name);
+
+        const outputs = el("td");
+        const chips = el("div", "chips");
+        for (const output of track.outputs) {
+            chips.appendChild(el("span", "chip", `Out ${formatOutputs(output)}`));
+        }
+        if (track.main_send) chips.appendChild(el("span", "chip master", track.depth > 0 ? "→ Parent" : "→ Master"));
+        if (!chips.childElementCount) chips.appendChild(el("span", "none", "—"));
+        outputs.appendChild(chips);
+        tr.appendChild(outputs);
+
+        const status = el("td");
+        if (track.muted) status.appendChild(el("span", "chip mute", "MUTED"));
+        tr.appendChild(status);
+
+        tr.appendChild(el("td", "vol", formatVolume(track.volume_db)));
+        tr.appendChild(el("td", "bank", `${Math.ceil(track.number / BANK_SIZE)}`));
+        return tr;
+    }
+
+    function render(state) {
+        if (!state.tracks) {
+            elTable.hidden = true;
+            elMessage.hidden = false;
+            elSummary.textContent = "";
+            return;
+        }
+
+        const tracks = visibleTracks(state.tracks);
+        elRows.replaceChildren(...tracks.map(renderRow));
+        elTable.hidden = tracks.length === 0;
+        elMessage.hidden = tracks.length > 0;
+        if (tracks.length === 0) elMessage.textContent = "This project has no tracks to show.";
+
+        const muted = tracks.filter((t) => t.muted).length;
+        elSummary.textContent = `${tracks.length} track${tracks.length === 1 ? "" : "s"}` +
+            (muted ? ` · ${muted} muted` : "");
+    }
+
+    const tracksEvents = new EventSource("/tracks/events");
+    tracksEvents.onopen = () => {
+        elConn.classList.add("ok");
+        elConn.title = "Connected";
+    };
+    tracksEvents.onmessage = (event) => {
+        try {
+            render(JSON.parse(event.data));
+        } catch (err) {
+            console.error("Failed to parse tracks SSE payload:", err);
+        }
+    };
+    tracksEvents.onerror = () => {
+        elConn.classList.remove("ok");
+        elConn.title = "Disconnected";
+    };
+
+    const projectEvents = new EventSource("/events");
+    projectEvents.onmessage = (event) => {
+        try {
+            const data = JSON.parse(event.data);
+            elProject.textContent = data.name || "Untitled Project";
+        } catch (err) {
+            console.error("Failed to parse project SSE payload:", err);
+        }
+    };
+</script>
+</body>
+</html>

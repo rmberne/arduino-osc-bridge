@@ -1,21 +1,60 @@
-use crate::osc_manager::ProjectState;
+use crate::osc_manager::{
+    MixerCommand, MixerState, ProjectState, TrackList, TrackState, BANK_SIZE,
+};
+use axum::extract::{FromRef, Path};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive};
 use axum::{
     extract::State,
     response::{Html, Sse},
-    routing::get,
-    Router,
+    routing::{get, post},
+    Json, Router,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
-use tracing::info;
+use tracing::{info, warn};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
+const MIXER_HTML: &str = include_str!("../static/mixer.html");
+const TRACKS_HTML: &str = include_str!("../static/tracks.html");
+
+/// Shared state for all routes.
+#[derive(Clone)]
+pub struct AppState {
+    pub display_rx: watch::Receiver<ProjectState>,
+    pub mixer_rx: watch::Receiver<MixerState>,
+    pub tracks_rx: watch::Receiver<TrackList>,
+    pub mixer_cmd_tx: mpsc::Sender<MixerCommand>,
+}
+
+impl FromRef<AppState> for watch::Receiver<ProjectState> {
+    fn from_ref(state: &AppState) -> Self {
+        state.display_rx.clone()
+    }
+}
+
+impl FromRef<AppState> for watch::Receiver<MixerState> {
+    fn from_ref(state: &AppState) -> Self {
+        state.mixer_rx.clone()
+    }
+}
+
+impl FromRef<AppState> for watch::Receiver<TrackList> {
+    fn from_ref(state: &AppState) -> Self {
+        state.tracks_rx.clone()
+    }
+}
+
+impl FromRef<AppState> for mpsc::Sender<MixerCommand> {
+    fn from_ref(state: &AppState) -> Self {
+        state.mixer_cmd_tx.clone()
+    }
+}
 
 #[derive(Serialize)]
 struct DisplayStateDTO<'a> {
@@ -35,6 +74,47 @@ impl<'a> From<&'a ProjectState> for DisplayStateDTO<'a> {
     }
 }
 
+#[derive(Serialize)]
+struct TrackDTO<'a> {
+    /// 1-based bank slot, used to address the track in commands.
+    slot: usize,
+    name: &'a str,
+    number: &'a str,
+    volume: f32,
+    volume_str: &'a str,
+}
+
+#[derive(Serialize)]
+struct MixerStateDTO<'a> {
+    tracks: Vec<TrackDTO<'a>>,
+}
+
+impl<'a> From<&'a MixerState> for MixerStateDTO<'a> {
+    fn from(state: &'a MixerState) -> Self {
+        // All slots are sent as-is; filtering (e.g. hidden `_` tracks) is
+        // the UI's job.
+        let tracks = state
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t): (usize, &'a TrackState)| TrackDTO {
+                slot: i + 1,
+                name: &t.name,
+                number: &t.number,
+                volume: t.volume,
+                volume_str: &t.volume_str,
+            })
+            .collect();
+        Self { tracks }
+    }
+}
+
+#[derive(Deserialize)]
+struct VolumeRequest {
+    /// Normalized fader position in `0.0..=1.0`.
+    value: f32,
+}
+
 async fn ping() -> &'static str {
     "pong"
 }
@@ -43,31 +123,111 @@ async fn index_html() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
-async fn sse_handler(
-    State(rx): State<watch::Receiver<ProjectState>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = WatchStream::new(rx).map(|state| {
-        let dto = DisplayStateDTO::from(&state);
-        let json = serde_json::to_string(&dto).unwrap_or_default();
-        Ok(Event::default().data(json))
-    });
+async fn mixer_html() -> Html<&'static str> {
+    Html(MIXER_HTML)
+}
 
+async fn tracks_html() -> Html<&'static str> {
+    Html(TRACKS_HTML)
+}
+
+fn sse_from_watch<T, F>(
+    rx: watch::Receiver<T>,
+    to_json: F,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
+where
+    T: Clone + Send + Sync + 'static,
+    F: Fn(&T) -> String + Send + 'static,
+{
+    let stream = WatchStream::new(rx).map(move |state| Ok(Event::default().data(to_json(&state))));
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-fn create_app(state: watch::Receiver<ProjectState>) -> Router {
+async fn sse_handler(
+    State(rx): State<watch::Receiver<ProjectState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    sse_from_watch(rx, |state| {
+        serde_json::to_string(&DisplayStateDTO::from(state)).unwrap_or_default()
+    })
+}
+
+async fn mixer_sse_handler(
+    State(rx): State<watch::Receiver<MixerState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    sse_from_watch(rx, |state| {
+        serde_json::to_string(&MixerStateDTO::from(state)).unwrap_or_default()
+    })
+}
+
+/// Streams the full project track list. Like the mixer stream, hidden (`_`)
+/// tracks are included; the UI filters them.
+async fn tracks_sse_handler(
+    State(rx): State<watch::Receiver<TrackList>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    sse_from_watch(rx, |list| serde_json::to_string(list).unwrap_or_default())
+}
+
+async fn send_mixer_command(tx: &mpsc::Sender<MixerCommand>, command: MixerCommand) -> StatusCode {
+    match tx.send(command).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => {
+            warn!(?command, "Mixer command channel closed, dropping command");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+async fn bank_next(State(tx): State<mpsc::Sender<MixerCommand>>) -> StatusCode {
+    send_mixer_command(&tx, MixerCommand::BankNext).await
+}
+
+async fn bank_prev(State(tx): State<mpsc::Sender<MixerCommand>>) -> StatusCode {
+    send_mixer_command(&tx, MixerCommand::BankPrev).await
+}
+
+async fn refresh(State(tx): State<mpsc::Sender<MixerCommand>>) -> StatusCode {
+    send_mixer_command(&tx, MixerCommand::Refresh).await
+}
+
+async fn set_volume(
+    State(tx): State<mpsc::Sender<MixerCommand>>,
+    Path(slot): Path<usize>,
+    Json(req): Json<VolumeRequest>,
+) -> StatusCode {
+    if !(1..=BANK_SIZE).contains(&slot) || !(0.0..=1.0).contains(&req.value) {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    send_mixer_command(
+        &tx,
+        MixerCommand::SetVolume {
+            slot,
+            value: req.value,
+        },
+    )
+    .await
+}
+
+fn create_app(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_html))
         .route("/events", get(sse_handler))
+        .route("/mixer", get(mixer_html))
+        .route("/mixer/events", get(mixer_sse_handler))
+        .route("/tracks", get(tracks_html))
+        .route("/tracks/events", get(tracks_sse_handler))
+        .route("/api/mixer/bank/next", post(bank_next))
+        .route("/api/mixer/bank/prev", post(bank_prev))
+        .route("/api/mixer/refresh", post(refresh))
+        .route("/api/mixer/tracks/{slot}/volume", post(set_volume))
         .route("/ping", get(ping))
         .with_state(state)
 }
 
 pub async fn run_web_server(
     mut shutdown: watch::Receiver<bool>,
-    display_rx: watch::Receiver<ProjectState>,
+    state: AppState,
 ) -> std::io::Result<()> {
-    let app = create_app(display_rx);
+    let app = create_app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -86,7 +246,9 @@ pub async fn run_web_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osc_manager::{handle_message, new_play_state, TransportState};
+    use crate::osc_manager::{
+        handle_message, new_play_state, FeedbackSinks, HardwareOutput, ProjectTrack, TransportState,
+    };
     use axum::{
         body::Body,
         http::{header, Request, StatusCode},
@@ -95,10 +257,262 @@ mod tests {
     use tokio::sync::mpsc;
     use tower::ServiceExt; // Provides the `oneshot` method on `Router`
 
+    /// Builds an [`AppState`] around `display_rx`, returning the mixer
+    /// state sender and mixer command receiver for inspection.
+    fn app_state(
+        display_rx: watch::Receiver<ProjectState>,
+    ) -> (
+        AppState,
+        watch::Sender<MixerState>,
+        mpsc::Receiver<MixerCommand>,
+    ) {
+        let (state, mixer_tx, _tracks_tx, mixer_cmd_rx) = full_app_state(display_rx);
+        (state, mixer_tx, mixer_cmd_rx)
+    }
+
+    fn full_app_state(
+        display_rx: watch::Receiver<ProjectState>,
+    ) -> (
+        AppState,
+        watch::Sender<MixerState>,
+        watch::Sender<TrackList>,
+        mpsc::Receiver<MixerCommand>,
+    ) {
+        let (mixer_tx, mixer_rx) = watch::channel(MixerState::default());
+        let (tracks_tx, tracks_rx) = watch::channel(TrackList::default());
+        let (mixer_cmd_tx, mixer_cmd_rx) = mpsc::channel(8);
+        (
+            AppState {
+                display_rx,
+                mixer_rx,
+                tracks_rx,
+                mixer_cmd_tx,
+            },
+            mixer_tx,
+            tracks_tx,
+            mixer_cmd_rx,
+        )
+    }
+
+    fn test_app(display_rx: watch::Receiver<ProjectState>) -> Router {
+        create_app(app_state(display_rx).0)
+    }
+
+    async fn get_body(app: Router, uri: &str) -> (StatusCode, String) {
+        let response = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn serves_tracks_html_with_navigation_to_mixer() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (status, body) = get_body(test_app(display_rx), "/tracks").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<title>Tracks</title>"));
+        assert!(body.contains(r#"href="/mixer""#));
+    }
+
+    #[tokio::test]
+    async fn mixer_html_links_to_tracks_view() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (_, body) = get_body(test_app(display_rx), "/mixer").await;
+        assert!(body.contains(r#"href="/tracks""#));
+    }
+
+    #[tokio::test]
+    async fn tracks_events_stream_pending_then_full_list() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (state, _mixer_tx, tracks_tx, _cmd_rx) = full_app_state(display_rx);
+        let response = create_app(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/tracks/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+
+        let initial = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.as_ref(), b"data: {\"tracks\":null}\n\n");
+
+        tracks_tx.send_replace(TrackList {
+            tracks: Some(vec![ProjectTrack {
+                number: 1,
+                name: "_Click".into(),
+                depth: 0,
+                is_folder: false,
+                color: Some("#00ff00".into()),
+                muted: false,
+                volume_db: Some(-6.0),
+                main_send: false,
+                outputs: vec![HardwareOutput { first: 7, count: 1 }],
+            }]),
+        });
+        let updated = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let updated = String::from_utf8(updated.to_vec()).unwrap();
+        assert!(updated.contains(
+            r##"{"number":1,"name":"_Click","depth":0,"is_folder":false,"color":"#00ff00","muted":false,"volume_db":-6.0,"main_send":false,"outputs":[{"first":7,"count":1}]}"##
+        ));
+    }
+
+    fn post_json(uri: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn serves_mixer_html() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let response = test_app(display_rx)
+            .oneshot(
+                Request::builder()
+                    .uri("/mixer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("<title>Mixer</title>"));
+    }
+
+    #[tokio::test]
+    async fn mixer_events_stream_all_bank_slots_including_hidden_tracks() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (state, mixer_tx, _cmd_rx) = app_state(display_rx);
+        let app = create_app(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/mixer/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let initial = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let initial = String::from_utf8(initial.to_vec()).unwrap();
+        assert_eq!(initial.matches(r#""slot":"#).count(), BANK_SIZE);
+
+        mixer_tx.send_modify(|s| {
+            s.tracks[0].name = "Bass".into();
+            s.tracks[0].number = "1".into();
+            s.tracks[0].volume = 0.25;
+            s.tracks[0].volume_str = "-12.00dB".into();
+            s.tracks[1].name = "_Click".into();
+        });
+        let updated = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let updated = String::from_utf8(updated.to_vec()).unwrap();
+        assert!(updated.contains(
+            r#"{"slot":1,"name":"Bass","number":"1","volume":0.25,"volume_str":"-12.00dB"}"#
+        ));
+        // Filtering hidden tracks is the UI's job; the stream carries them.
+        assert!(updated.contains(r#""name":"_Click""#));
+    }
+
+    #[tokio::test]
+    async fn mixer_endpoints_forward_commands() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (state, _mixer_tx, mut cmd_rx) = app_state(display_rx);
+        let app = create_app(state);
+
+        for (uri, expected) in [
+            ("/api/mixer/bank/next", MixerCommand::BankNext),
+            ("/api/mixer/bank/prev", MixerCommand::BankPrev),
+            ("/api/mixer/refresh", MixerCommand::Refresh),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{uri}");
+            assert_eq!(cmd_rx.recv().await, Some(expected));
+        }
+
+        let response = app
+            .oneshot(post_json("/api/mixer/tracks/4/volume", r#"{"value":0.75}"#))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            cmd_rx.recv().await,
+            Some(MixerCommand::SetVolume {
+                slot: 4,
+                value: 0.75
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn set_volume_rejects_invalid_slot_or_value() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let (state, _mixer_tx, mut cmd_rx) = app_state(display_rx);
+        let app = create_app(state);
+
+        for (uri, body) in [
+            ("/api/mixer/tracks/0/volume", r#"{"value":0.5}"#),
+            ("/api/mixer/tracks/9/volume", r#"{"value":0.5}"#),
+            ("/api/mixer/tracks/1/volume", r#"{"value":1.5}"#),
+            ("/api/mixer/tracks/1/volume", r#"{"value":-0.1}"#),
+        ] {
+            let response = app.clone().oneshot(post_json(uri, body)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{uri} {body}"
+            );
+        }
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn serves_index_html() {
         let (_, state_rx) = watch::channel(ProjectState::default());
-        let app = create_app(state_rx);
+        let app = test_app(state_rx);
 
         let response = app
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -121,7 +535,7 @@ mod tests {
     #[tokio::test]
     async fn ping_returns_200_and_correct_body() {
         let (_, state_rx) = watch::channel(ProjectState::default());
-        let app = create_app(state_rx);
+        let app = test_app(state_rx);
 
         // Build a mock HTTP GET request to "/ping"
         let response = app
@@ -143,7 +557,7 @@ mod tests {
     #[tokio::test]
     async fn events_streams_initial_and_updated_project_state() {
         let (state_tx, state_rx) = watch::channel(ProjectState::default());
-        let app = create_app(state_rx);
+        let app = test_app(state_rx);
 
         let response = app
             .oneshot(
@@ -247,21 +661,28 @@ mod tests {
             ("/tempo/raw", vec![OscType::Float(126.0)]),
             ("/play", vec![OscType::Float(1.0)]),
         ] {
+            let (mixer_tx, _) = watch::channel(MixerState::default());
+            let (tracks_tx, _) = watch::channel(TrackList::default());
+            let sinks = FeedbackSinks {
+                play_state: &play_state,
+                state_tx: &transport_tx,
+                display_tx: &display_tx,
+                mixer_tx: &mixer_tx,
+                tracks_tx: &tracks_tx,
+            };
             handle_message(
                 OscMessage {
                     addr: addr.to_string(),
                     args,
                 },
-                &play_state,
-                &transport_tx,
-                &display_tx,
+                &sinks,
             )
             .await;
         }
 
         assert_eq!(transport_rx.recv().await, Some(TransportState::Playing));
 
-        let app = create_app(display_rx);
+        let app = test_app(display_rx);
         let response = app
             .oneshot(
                 Request::builder()

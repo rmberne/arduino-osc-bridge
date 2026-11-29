@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rosc::{OscMessage, OscPacket, OscType};
+use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -20,6 +21,20 @@ const ADDR_PLAY: &str = "/play";
 const ADDR_STOP: &str = "/stop";
 const ADDR_PROJECT_NAME: &str = "/project/name";
 const ADDR_TITLE: &str = "/title";
+/// Full project track list as a JSON string, sent by the
+/// `send_project_tracks.lua` ReaScript (Reaper's OSC surface only reports
+/// one bank at a time).
+const ADDR_PROJECT_TRACKS: &str = "/project/tracks";
+const ADDR_BANK_NEXT: &str = "/device/track/bank/+";
+const ADDR_BANK_PREV: &str = "/device/track/bank/-";
+/// "Control surface: Refresh all surfaces": makes Reaper re-send its full
+/// feedback state (track names, volumes, tempo, ...).
+const ACTION_REFRESH_SURFACES: &str = "/action/41743";
+
+/// Number of tracks Reaper reports per bank (`DEVICE_TRACK_COUNT` in the
+/// `Default` OSC pattern config). Track feedback uses bank-relative slots
+/// `/track/1/...` to `/track/8/...`.
+pub const BANK_SIZE: usize = 8;
 
 pub type PlayState = Arc<AtomicBool>;
 
@@ -53,6 +68,137 @@ impl Default for ProjectState {
             bpm: 120.0,
             is_playing: false,
         }
+    }
+}
+
+/// One bank slot of Reaper's mixer, as reported by `/track/@/...` feedback.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TrackState {
+    /// Track name (`/track/@/name`). Empty when the slot has no track.
+    pub name: String,
+    /// Absolute track number as a string (`/track/@/number/str`).
+    pub number: String,
+    /// Normalized fader position in `0.0..=1.0` (`/track/@/volume`).
+    pub volume: f32,
+    /// Human-readable volume, e.g. `"-3.20dB"` (`/track/@/volume/str`).
+    pub volume_str: String,
+}
+
+/// The currently selected bank of tracks, indexed by bank slot (0-based).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MixerState {
+    pub tracks: [TrackState; BANK_SIZE],
+}
+
+/// A hardware output a track is routed to (1-based first channel).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareOutput {
+    pub first: u32,
+    pub count: u32,
+}
+
+/// One track of the project, as reported by `send_project_tracks.lua`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectTrack {
+    /// Absolute 1-based track number.
+    pub number: u32,
+    pub name: String,
+    /// Folder nesting depth (0 = top level).
+    pub depth: u32,
+    pub is_folder: bool,
+    /// Custom track color as `#rrggbb`, if set.
+    pub color: Option<String>,
+    pub muted: bool,
+    /// Fader volume in dB; `None` means -inf.
+    pub volume_db: Option<f32>,
+    /// Whether the track feeds its parent / the master.
+    pub main_send: bool,
+    pub outputs: Vec<HardwareOutput>,
+}
+
+/// The full track list of the current project. `tracks` is `None` until
+/// the first list is received.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TrackList {
+    pub tracks: Option<Vec<ProjectTrack>>,
+}
+
+/// Mixer control requests coming from the web UI, to be relayed to Reaper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MixerCommand {
+    BankNext,
+    BankPrev,
+    /// Ask Reaper to re-send its full feedback state.
+    Refresh,
+    /// Set the fader of bank slot `slot` (1-based) to a normalized value.
+    SetVolume {
+        slot: usize,
+        value: f32,
+    },
+}
+
+impl MixerCommand {
+    pub fn to_osc(self) -> OscMessage {
+        let (addr, args) = match self {
+            MixerCommand::BankNext => (ADDR_BANK_NEXT.to_string(), vec![OscType::Float(1.0)]),
+            MixerCommand::BankPrev => (ADDR_BANK_PREV.to_string(), vec![OscType::Float(1.0)]),
+            MixerCommand::Refresh => (
+                ACTION_REFRESH_SURFACES.to_string(),
+                vec![OscType::Float(1.0)],
+            ),
+            MixerCommand::SetVolume { slot, value } => (
+                format!("/track/{slot}/volume"),
+                vec![OscType::Float(value.clamp(0.0, 1.0))],
+            ),
+        };
+        OscMessage { addr, args }
+    }
+}
+
+/// A piece of per-track feedback, parsed from a `/track/<slot>/<field>`
+/// address. `slot` is 0-based.
+#[derive(Debug, Clone, PartialEq)]
+enum TrackUpdate {
+    Name(usize, String),
+    Number(usize, String),
+    Volume(usize, f32),
+    VolumeStr(usize, String),
+}
+
+fn parse_track_update(msg: &OscMessage) -> Option<TrackUpdate> {
+    let rest = msg.addr.strip_prefix("/track/")?;
+    let (slot, field) = rest.split_once('/')?;
+    let slot: usize = slot.parse().ok()?;
+    if !(1..=BANK_SIZE).contains(&slot) {
+        return None;
+    }
+    let slot = slot - 1;
+    let arg = msg.args.first()?;
+    match (field, arg) {
+        ("name", OscType::String(s)) => Some(TrackUpdate::Name(slot, s.clone())),
+        ("number/str", OscType::String(s)) => Some(TrackUpdate::Number(slot, s.clone())),
+        ("volume/str", OscType::String(s)) => Some(TrackUpdate::VolumeStr(slot, s.clone())),
+        ("volume", OscType::Float(v)) if v.is_finite() => {
+            Some(TrackUpdate::Volume(slot, v.clamp(0.0, 1.0)))
+        }
+        _ => None,
+    }
+}
+
+fn apply_track_update(state: &mut MixerState, update: TrackUpdate) -> bool {
+    fn set<T: PartialEq>(field: &mut T, value: T) -> bool {
+        if *field == value {
+            false
+        } else {
+            *field = value;
+            true
+        }
+    }
+    match update {
+        TrackUpdate::Name(i, v) => set(&mut state.tracks[i].name, v),
+        TrackUpdate::Number(i, v) => set(&mut state.tracks[i].number, v),
+        TrackUpdate::Volume(i, v) => set(&mut state.tracks[i].volume, v),
+        TrackUpdate::VolumeStr(i, v) => set(&mut state.tracks[i].volume_str, v),
     }
 }
 
@@ -148,16 +294,60 @@ async fn send_command(socket: &UdpSocket, target_addr: SocketAddr, command: char
     }
 
     for packet in packets {
-        match rosc::encoder::encode(&packet) {
-            Ok(buf) => match socket.send_to(&buf, target_addr).await {
-                Ok(_) => {
-                    debug!(command = %command, target = %target_addr, "Forwarded command to Reaper")
-                }
-                Err(e) => error!(error = %e, "Failed to send OSC packet to Reaper"),
-            },
-            Err(e) => error!(error = ?e, "Failed to encode OSC packet"),
+        if send_packet(socket, target_addr, &packet).await {
+            debug!(command = %command, target = %target_addr, "Forwarded command to Reaper");
         }
     }
+}
+
+/// Encodes and sends `packet`, logging failures. Returns `true` on success.
+async fn send_packet(socket: &UdpSocket, target_addr: SocketAddr, packet: &OscPacket) -> bool {
+    match rosc::encoder::encode(packet) {
+        Ok(buf) => match socket.send_to(&buf, target_addr).await {
+            Ok(_) => true,
+            Err(e) => {
+                error!(error = %e, "Failed to send OSC packet to Reaper");
+                false
+            }
+        },
+        Err(e) => {
+            error!(error = ?e, "Failed to encode OSC packet");
+            false
+        }
+    }
+}
+
+/// Relays [`MixerCommand`]s (from the web UI) to Reaper as OSC messages.
+pub async fn run_mixer_outbound(
+    mut rx: mpsc::Receiver<MixerCommand>,
+    target_addr: SocketAddr,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    info!(target = %target_addr, "OSC mixer outbound socket ready");
+
+    loop {
+        tokio::select! {
+            maybe_command = rx.recv() => {
+                let Some(command) = maybe_command else {
+                    info!("Mixer command channel closed, stopping OSC mixer outbound task");
+                    break;
+                };
+                let packet = OscPacket::Message(command.to_osc());
+                if send_packet(&socket, target_addr, &packet).await {
+                    debug!(?command, target = %target_addr, "Forwarded mixer command to Reaper");
+                }
+            }
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    info!("Shutdown signal received, stopping OSC mixer outbound task");
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Listens for OSC feedback from Reaper and reacts to it:
@@ -168,6 +358,10 @@ async fn send_command(socket: &UdpSocket, target_addr: SocketAddr, command: char
 /// - `/stop` (with a positive float arg) marks the transport as stopped and
 ///   emits [`TransportState::Stopped`] on `state_tx` and updates display state.
 ///
+/// - `/track/<slot>/{name,number/str,volume,volume/str}` update the
+///   current bank's [`MixerState`].
+/// - `/project/tracks` (JSON string) replaces the project's [`TrackList`].
+///
 /// `state_tx` carries domain-level events only; this module has no notion
 /// of how (or whether) those events get relayed to any hardware.
 pub async fn run_inbound(
@@ -175,21 +369,29 @@ pub async fn run_inbound(
     play_state: PlayState,
     state_tx: mpsc::Sender<TransportState>,
     display_tx: watch::Sender<ProjectState>,
+    mixer_tx: watch::Sender<MixerState>,
+    tracks_tx: watch::Sender<TrackList>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let socket = UdpSocket::bind(listen_addr).await?;
     info!(addr = %listen_addr, "Listening for OSC feedback from Reaper");
 
-    let mut buf = [0u8; 1024];
+    let sinks = FeedbackSinks {
+        play_state: &play_state,
+        state_tx: &state_tx,
+        display_tx: &display_tx,
+        mixer_tx: &mixer_tx,
+        tracks_tx: &tracks_tx,
+    };
+    // Bank changes produce large bundles; size for the max UDP payload.
+    let mut buf = vec![0u8; 65_536];
     loop {
         tokio::select! {
             result = socket.recv_from(&mut buf) => {
                 let (size, src) = result?;
                 debug!(bytes = size, from = %src, "Received UDP packet");
                 match rosc::decoder::decode_udp(&buf[..size]) {
-                    Ok((_, packet)) => {
-                        handle_packet(packet, &play_state, &state_tx, &display_tx).await
-                    }
+                    Ok((_, packet)) => handle_packet(packet, &sinks).await,
                     Err(e) => warn!(error = ?e, "Failed to decode OSC packet from Reaper"),
                 }
             }
@@ -205,30 +407,46 @@ pub async fn run_inbound(
     Ok(())
 }
 
+/// Everything Reaper feedback can update.
+pub(crate) struct FeedbackSinks<'a> {
+    pub play_state: &'a PlayState,
+    pub state_tx: &'a mpsc::Sender<TransportState>,
+    pub display_tx: &'a watch::Sender<ProjectState>,
+    pub mixer_tx: &'a watch::Sender<MixerState>,
+    pub tracks_tx: &'a watch::Sender<TrackList>,
+}
+
 fn handle_packet<'a>(
     packet: OscPacket,
-    play_state: &'a PlayState,
-    state_tx: &'a mpsc::Sender<TransportState>,
-    display_tx: &'a watch::Sender<ProjectState>,
+    sinks: &'a FeedbackSinks<'a>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         match packet {
-            OscPacket::Message(msg) => handle_message(msg, play_state, state_tx, display_tx).await,
+            OscPacket::Message(msg) => handle_message(msg, sinks).await,
             OscPacket::Bundle(bundle) => {
                 for nested in bundle.content {
-                    handle_packet(nested, play_state, state_tx, display_tx).await;
+                    handle_packet(nested, sinks).await;
                 }
             }
         }
     })
 }
 
-pub(crate) async fn handle_message(
-    msg: OscMessage,
-    play_state: &PlayState,
-    state_tx: &mpsc::Sender<TransportState>,
-    display_tx: &watch::Sender<ProjectState>,
-) {
+pub(crate) async fn handle_message(msg: OscMessage, sinks: &FeedbackSinks<'_>) {
+    let FeedbackSinks {
+        play_state,
+        state_tx,
+        display_tx,
+        mixer_tx,
+        tracks_tx,
+    } = sinks;
+
+    if let Some(update) = parse_track_update(&msg) {
+        // Only notify SSE subscribers when something actually changed.
+        mixer_tx.send_if_modified(|state| apply_track_update(state, update));
+        return;
+    }
+
     match msg.addr.as_str() {
         ADDR_TEMPO => match extract_tempo(&msg) {
             Some(bpm) => {
@@ -259,6 +477,24 @@ pub(crate) async fn handle_message(
                 display_tx.send_modify(|state| state.name.clone_from(name));
             }
         }
+        ADDR_PROJECT_TRACKS => match msg.args.first() {
+            Some(OscType::String(json)) => match serde_json::from_str::<Vec<ProjectTrack>>(json) {
+                Ok(tracks) => {
+                    // The script re-sends periodically; only notify on change.
+                    tracks_tx.send_if_modified(|list| {
+                        if list.tracks.as_ref() == Some(&tracks) {
+                            false
+                        } else {
+                            debug!(count = tracks.len(), "Received project track list");
+                            list.tracks = Some(tracks);
+                            true
+                        }
+                    });
+                }
+                Err(e) => warn!(error = %e, "Ignoring malformed /project/tracks payload"),
+            },
+            _ => warn!("Received /project/tracks message without a string payload"),
+        },
         _ => debug!(addr = %msg.addr, args = ?msg.args, "Received unhandled OSC message"),
     }
 }
@@ -273,6 +509,265 @@ async fn send_transport_state(state_tx: &mpsc::Sender<TransportState>, state: Tr
 mod tests {
     use super::*;
     use rosc::{OscMessage, OscPacket, OscType};
+
+    /// Feeds `msg` through [`handle_message`] with a throwaway mixer state.
+    async fn feed_message(
+        msg: OscMessage,
+        play_state: &PlayState,
+        state_tx: &mpsc::Sender<TransportState>,
+        display_tx: &watch::Sender<ProjectState>,
+    ) {
+        let (mixer_tx, _) = watch::channel(MixerState::default());
+        let (tracks_tx, _) = watch::channel(TrackList::default());
+        let sinks = FeedbackSinks {
+            play_state,
+            state_tx,
+            display_tx,
+            mixer_tx: &mixer_tx,
+            tracks_tx: &tracks_tx,
+        };
+        handle_message(msg, &sinks).await;
+    }
+
+    /// Feeds `packet` through [`handle_packet`] with a throwaway mixer state.
+    async fn feed_packet(
+        packet: OscPacket,
+        play_state: &PlayState,
+        state_tx: &mpsc::Sender<TransportState>,
+        display_tx: &watch::Sender<ProjectState>,
+    ) {
+        let (mixer_tx, _) = watch::channel(MixerState::default());
+        let (tracks_tx, _) = watch::channel(TrackList::default());
+        let sinks = FeedbackSinks {
+            play_state,
+            state_tx,
+            display_tx,
+            mixer_tx: &mixer_tx,
+            tracks_tx: &tracks_tx,
+        };
+        handle_packet(packet, &sinks).await;
+    }
+
+    fn msg(addr: &str, arg: OscType) -> OscMessage {
+        OscMessage {
+            addr: addr.to_string(),
+            args: vec![arg],
+        }
+    }
+
+    #[test]
+    fn mixer_commands_map_to_reaper_osc() {
+        assert_eq!(
+            MixerCommand::BankNext.to_osc(),
+            msg("/device/track/bank/+", OscType::Float(1.0))
+        );
+        assert_eq!(
+            MixerCommand::BankPrev.to_osc(),
+            msg("/device/track/bank/-", OscType::Float(1.0))
+        );
+        assert_eq!(
+            MixerCommand::Refresh.to_osc(),
+            msg("/action/41743", OscType::Float(1.0))
+        );
+        assert_eq!(
+            MixerCommand::SetVolume {
+                slot: 3,
+                value: 0.5
+            }
+            .to_osc(),
+            msg("/track/3/volume", OscType::Float(0.5))
+        );
+    }
+
+    #[test]
+    fn set_volume_clamps_to_normalized_range() {
+        let high = MixerCommand::SetVolume {
+            slot: 1,
+            value: 1.5,
+        };
+        assert_eq!(high.to_osc().args, vec![OscType::Float(1.0)]);
+        let low = MixerCommand::SetVolume {
+            slot: 1,
+            value: -0.2,
+        };
+        assert_eq!(low.to_osc().args, vec![OscType::Float(0.0)]);
+    }
+
+    #[test]
+    fn parses_track_feedback_for_bank_slots() {
+        assert_eq!(
+            parse_track_update(&msg("/track/1/name", OscType::String("Kick".into()))),
+            Some(TrackUpdate::Name(0, "Kick".into()))
+        );
+        assert_eq!(
+            parse_track_update(&msg("/track/8/number/str", OscType::String("16".into()))),
+            Some(TrackUpdate::Number(7, "16".into()))
+        );
+        assert_eq!(
+            parse_track_update(&msg("/track/2/volume", OscType::Float(0.716))),
+            Some(TrackUpdate::Volume(1, 0.716))
+        );
+        assert_eq!(
+            parse_track_update(&msg(
+                "/track/2/volume/str",
+                OscType::String("-3.20dB".into())
+            )),
+            Some(TrackUpdate::VolumeStr(1, "-3.20dB".into()))
+        );
+    }
+
+    #[test]
+    fn ignores_unsupported_or_out_of_bank_track_feedback() {
+        for m in [
+            msg("/track/0/name", OscType::String("x".into())),
+            msg("/track/9/name", OscType::String("x".into())),
+            msg("/track/name", OscType::String("x".into())),
+            msg("/track/1/vu", OscType::Float(0.3)),
+            msg("/track/1/volume", OscType::String("loud".into())),
+            msg("/track/1/volume", OscType::Float(f32::NAN)),
+            msg("/track/x/name", OscType::String("x".into())),
+        ] {
+            assert_eq!(parse_track_update(&m), None, "{}", m.addr);
+        }
+    }
+
+    const TRACKS_JSON: &str = r##"[
+        {"number":1,"name":"_Drums","depth":0,"is_folder":true,"color":"#ff0000","muted":false,
+         "volume_db":0.0,"main_send":true,"outputs":[]},
+        {"number":2,"name":"Kick","depth":1,"is_folder":false,"color":null,"muted":true,
+         "volume_db":null,"main_send":false,"outputs":[{"first":3,"count":2}]}
+    ]"##;
+
+    #[tokio::test]
+    async fn project_tracks_payload_replaces_track_list_only_when_changed() {
+        let play_state = new_play_state();
+        let (state_tx, _state_rx) = mpsc::channel::<TransportState>(4);
+        let (display_tx, _) = watch::channel(ProjectState::default());
+        let (mixer_tx, _) = watch::channel(MixerState::default());
+        let (tracks_tx, mut tracks_rx) = watch::channel(TrackList::default());
+        let sinks = FeedbackSinks {
+            play_state: &play_state,
+            state_tx: &state_tx,
+            display_tx: &display_tx,
+            mixer_tx: &mixer_tx,
+            tracks_tx: &tracks_tx,
+        };
+        let payload = msg("/project/tracks", OscType::String(TRACKS_JSON.into()));
+
+        tracks_rx.mark_unchanged();
+        handle_message(payload.clone(), &sinks).await;
+        assert!(tracks_rx.has_changed().unwrap());
+        {
+            let list = tracks_rx.borrow_and_update();
+            let tracks = list.tracks.as_ref().unwrap();
+            assert_eq!(tracks.len(), 2);
+            assert_eq!(
+                tracks[1],
+                ProjectTrack {
+                    number: 2,
+                    name: "Kick".into(),
+                    depth: 1,
+                    is_folder: false,
+                    color: None,
+                    muted: true,
+                    volume_db: None,
+                    main_send: false,
+                    outputs: vec![HardwareOutput { first: 3, count: 2 }],
+                }
+            );
+        }
+
+        // Periodic re-sends of the same list must not wake SSE subscribers.
+        handle_message(payload, &sinks).await;
+        assert!(!tracks_rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn malformed_project_tracks_payload_keeps_last_list() {
+        let play_state = new_play_state();
+        let (state_tx, _state_rx) = mpsc::channel::<TransportState>(4);
+        let (display_tx, _) = watch::channel(ProjectState::default());
+        let (mixer_tx, _) = watch::channel(MixerState::default());
+        let (tracks_tx, tracks_rx) = watch::channel(TrackList::default());
+        let sinks = FeedbackSinks {
+            play_state: &play_state,
+            state_tx: &state_tx,
+            display_tx: &display_tx,
+            mixer_tx: &mixer_tx,
+            tracks_tx: &tracks_tx,
+        };
+        handle_message(
+            msg("/project/tracks", OscType::String(TRACKS_JSON.into())),
+            &sinks,
+        )
+        .await;
+        let before = tracks_rx.borrow().clone();
+
+        for bad in [
+            msg("/project/tracks", OscType::String("not json".into())),
+            msg(
+                "/project/tracks",
+                OscType::String(r#"[{"number":1}]"#.into()),
+            ),
+            msg("/project/tracks", OscType::Float(1.0)),
+        ] {
+            handle_message(bad, &sinks).await;
+        }
+        assert_eq!(*tracks_rx.borrow(), before);
+    }
+
+    #[tokio::test]
+    async fn track_feedback_updates_mixer_state_only_when_changed() {
+        let play_state = new_play_state();
+        let (state_tx, _state_rx) = mpsc::channel::<TransportState>(4);
+        let (display_tx, display_rx) = watch::channel(ProjectState::default());
+        let (mixer_tx, mut mixer_rx) = watch::channel(MixerState::default());
+        let (tracks_tx, _) = watch::channel(TrackList::default());
+        let sinks = FeedbackSinks {
+            play_state: &play_state,
+            state_tx: &state_tx,
+            display_tx: &display_tx,
+            mixer_tx: &mixer_tx,
+            tracks_tx: &tracks_tx,
+        };
+
+        let bundle = OscPacket::Bundle(rosc::OscBundle {
+            timetag: (0, 1).into(),
+            content: vec![
+                OscPacket::Message(msg("/track/1/name", OscType::String("Vox".into()))),
+                OscPacket::Message(msg("/track/1/number/str", OscType::String("9".into()))),
+                OscPacket::Message(msg("/track/1/volume", OscType::Float(0.5))),
+                OscPacket::Message(msg(
+                    "/track/1/volume/str",
+                    OscType::String("-6.00dB".into()),
+                )),
+                OscPacket::Message(msg("/track/3/name", OscType::String("_Click".into()))),
+            ],
+        });
+        mixer_rx.mark_unchanged();
+        handle_packet(bundle, &sinks).await;
+
+        assert!(mixer_rx.has_changed().unwrap());
+        {
+            let state = mixer_rx.borrow_and_update();
+            assert_eq!(
+                state.tracks[0],
+                TrackState {
+                    name: "Vox".into(),
+                    number: "9".into(),
+                    volume: 0.5,
+                    volume_str: "-6.00dB".into(),
+                }
+            );
+            assert_eq!(state.tracks[2].name, "_Click");
+            assert_eq!(state.tracks[1], TrackState::default());
+        }
+        assert!(!display_rx.has_changed().unwrap());
+
+        // Re-sending identical values must not wake SSE subscribers.
+        handle_message(msg("/track/1/volume", OscType::Float(0.5)), &sinks).await;
+        assert!(!mixer_rx.has_changed().unwrap());
+    }
 
     #[test]
     fn maps_play_stop_command_with_float_arg() {
@@ -400,7 +895,7 @@ mod tests {
             addr: "/play".to_string(),
             args: vec![OscType::Float(1.0)],
         };
-        handle_message(msg, &play_state, &state_tx, &display_tx).await;
+        feed_message(msg, &play_state, &state_tx, &display_tx).await;
 
         assert!(play_state.load(Ordering::Relaxed));
         assert_eq!(state_rx.recv().await, Some(TransportState::Playing));
@@ -421,7 +916,7 @@ mod tests {
             addr: "/stop".to_string(),
             args: vec![OscType::Float(1.0)],
         };
-        handle_message(msg, &play_state, &state_tx, &display_tx).await;
+        feed_message(msg, &play_state, &state_tx, &display_tx).await;
 
         assert!(!play_state.load(Ordering::Relaxed));
         assert_eq!(state_rx.recv().await, Some(TransportState::Stopped));
@@ -438,7 +933,7 @@ mod tests {
             addr: "/play".to_string(),
             args: vec![OscType::Float(0.0)],
         };
-        handle_message(msg, &play_state, &state_tx, &display_tx).await;
+        feed_message(msg, &play_state, &state_tx, &display_tx).await;
 
         assert!(!play_state.load(Ordering::Relaxed));
         assert!(!display_rx.borrow().is_playing);
@@ -478,7 +973,7 @@ mod tests {
             ],
         });
 
-        handle_packet(packet, &play_state, &transport_tx, &display_tx).await;
+        feed_packet(packet, &play_state, &transport_tx, &display_tx).await;
 
         assert_eq!(
             *display_rx.borrow(),
@@ -528,7 +1023,7 @@ mod tests {
                 args: vec![OscType::String("playing".to_string())],
             },
         ] {
-            handle_message(msg, &play_state, &transport_tx, &display_tx).await;
+            feed_message(msg, &play_state, &transport_tx, &display_tx).await;
         }
 
         assert_eq!(*display_rx.borrow(), initial);
@@ -560,7 +1055,7 @@ mod tests {
             ],
         });
 
-        handle_packet(packet, &play_state, &transport_tx, &display_tx).await;
+        feed_packet(packet, &play_state, &transport_tx, &display_tx).await;
         assert_eq!(display_rx.borrow().bpm, 120.0);
 
         let reversed_packet = OscPacket::Bundle(rosc::OscBundle {
@@ -576,10 +1071,10 @@ mod tests {
                 }),
             ],
         });
-        handle_packet(reversed_packet, &play_state, &transport_tx, &display_tx).await;
+        feed_packet(reversed_packet, &play_state, &transport_tx, &display_tx).await;
         assert_eq!(display_rx.borrow().bpm, 120.5);
 
-        handle_message(
+        feed_message(
             OscMessage {
                 addr: "/tempo".to_string(),
                 args: vec![OscType::Float(0.75)],
