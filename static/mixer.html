@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
     <title>Mixer</title>
+    <script src="/reaper-status.js"></script>
     <style>
         :root {
             --bg: #000;
@@ -122,6 +123,11 @@
             font-weight: 700;
         }
 
+        .bank button:disabled {
+            opacity: 0.4;
+            cursor: default;
+        }
+
         .bank button:active {
             background: #3f3f46;
         }
@@ -186,6 +192,7 @@
         /* ---------- Strips ---------- */
 
         main {
+            position: relative; /* containing block for <reaper-status> */
             flex: 1 1 auto;
             min-height: 0;
             display: flex;
@@ -349,7 +356,7 @@
     </button>
 </header>
 
-<main id="strips"></main>
+<main id="strips"><reaper-status></reaper-status></main>
 
 <div class="rotate">Rotate your device to landscape to use the mixer.</div>
 
@@ -503,7 +510,7 @@
             setUnlocked(false);  // locking is always one tap
             return;
         }
-        if (!connected) {
+        if (!connected || !reaperReady) {
             nudgeLock();
             return;
         }
@@ -674,11 +681,29 @@
     };
     mixerEvents.onerror = () => setConnected(false);
 
+    // REAPER status: when it closes or the project closes, the bridge clears
+    // the mixer state; here we also lock the faders and disable bank buttons.
+    let reaperReady = false;
+    const elBankButtons = [document.getElementById("bank-prev"), document.getElementById("bank-next")];
+
+    function setReaperReady(ready) {
+        reaperReady = ready;
+        for (const button of elBankButtons) button.disabled = !ready;
+        if (!ready) {
+            setUnlocked(false);
+            elProject.textContent = "";
+        }
+    }
+    setReaperReady(false);
+
     const projectEvents = new EventSource("/events");
+    document.querySelector("reaper-status").track(projectEvents);
+    projectEvents.onerror = () => setReaperReady(false);
     projectEvents.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
-            elProject.textContent = data.name || "Untitled Project";
+            setReaperReady(data.reaper === "ready");
+            if (reaperReady) elProject.textContent = data.name || "Untitled Project";
         } catch (err) {
             console.error("Failed to parse project SSE payload:", err);
         }

@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Stage Monitor</title>
+    <script src="/reaper-status.js"></script>
     <style>
         body {
             background-color: #000;
@@ -66,6 +67,7 @@
 <div id="project-name" class="project">Connecting...</div>
 <div class="tempo"><span id="tempo-value">---</span> <span class="tempo-unit">BPM</span></div>
 <div id="status" class="status stopped">STOPPED</div>
+<reaper-status fullscreen></reaper-status>
 
 <script>
     // FLAGS
@@ -84,10 +86,17 @@
 
     // Open SSE connection to the Axum route
     const evtSource = new EventSource("/events");
+    document.querySelector("reaper-status").track(evtSource);
 
     evtSource.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
+
+            // REAPER closed or no project: clear everything (the overlay explains why).
+            if (data.reaper !== "ready") {
+                resetDisplay();
+                return;
+            }
 
             // 1. Update Project Title
             if (elProject && data.name) {
@@ -121,6 +130,15 @@
     evtSource.onerror = (err) => {
         console.warn("SSE connection interrupted. Browser will automatically retry...", err);
     };
+
+    function resetDisplay() {
+        if (elProject) elProject.innerText = "";
+        if (elTempo) elTempo.innerText = "---";
+        if (isPlaying) {
+            isPlaying = false;
+            updateTransportUI(false);
+        }
+    }
 
     function updateTransportUI(playing) {
         if (!elStatus) return;

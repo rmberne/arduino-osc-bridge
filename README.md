@@ -100,6 +100,24 @@ automatically at launch, and it starts the other two. Each launch appends to `Sc
 
 ---
 
+## When REAPER or the project closes
+
+Every view (`/`, `/mixer`, `/tracks`) shows a full overlay instead of stale data when:
+
+| Overlay                   | Trigger                                                                                                                   |
+|:--------------------------|:--------------------------------------------------------------------------------------------------------------------------|
+| **REAPER is not running** | `send_project_tracks.lua` sends `/reaper/quit` as REAPER exits, or nothing is heard from REAPER for 12 s (e.g. a crash). |
+| **No project open**       | The current project has no file and no tracks (what REAPER shows after closing the last project).                        |
+| **Connection lost**       | The browser can't reach the bridge.                                                                                       |
+
+The bridge also clears the project name, tempo, mixer bank and track list, and sends "stopped" to the Arduino if REAPER
+was playing. When REAPER talks again, the bridge asks it to resend everything (`/action/41743`). The 12 s timeout
+relies on the script's 5 s heartbeat, so `send_project_tracks.lua` should always be installed.
+
+The overlay is the `<reaper-status>` web component in `static/reaper-status.js`, served at `/reaper-status.js`.
+
+---
+
 ## Mixer view
 
 Open `http://<host>:3000/mixer` in landscape orientation. It shows one fader per track in REAPER's current OSC bank

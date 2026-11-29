@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Tracks</title>
+    <script src="/reaper-status.js"></script>
     <style>
         :root {
             --bg: #000;
@@ -30,6 +31,13 @@
             color: var(--text);
             font-family: system-ui, sans-serif;
             padding: clamp(0.5rem, 1.5vw, 1rem);
+            display: flex;
+            flex-direction: column;
+        }
+
+        main {
+            position: relative; /* containing block for <reaper-status> */
+            flex: 1 1 auto;
         }
 
         /* ---------- Header ---------- */
@@ -241,6 +249,7 @@
 </header>
 
 <main>
+    <reaper-status></reaper-status>
     <table id="table" hidden>
         <thead>
         <tr>
@@ -352,9 +361,14 @@
         return tr;
     }
 
+    const WAITING_HTML = elMessage.innerHTML;
+
     function render(state) {
         if (!state.tracks) {
+            // Cleared (e.g. REAPER closed): empty the table, back to waiting.
+            elRows.replaceChildren();
             elTable.hidden = true;
+            elMessage.innerHTML = WAITING_HTML;
             elMessage.hidden = false;
             elSummary.textContent = "";
             return;
@@ -389,10 +403,13 @@
     };
 
     const projectEvents = new EventSource("/events");
+    // Overlay for REAPER closed / no project; the bridge also clears the
+    // track list, so the table empties itself underneath.
+    document.querySelector("reaper-status").track(projectEvents);
     projectEvents.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
-            elProject.textContent = data.name || "Untitled Project";
+            elProject.textContent = data.reaper === "ready" ? data.name || "Untitled Project" : "";
         } catch (err) {
             console.error("Failed to parse project SSE payload:", err);
         }

@@ -147,11 +147,14 @@ async fn main() {
 
     let inbound_task = tokio::spawn(osc_manager::run_inbound(
         feedback_addr,
-        play_state,
-        state_tx,
-        display_tx,
-        mixer_tx,
-        tracks_tx,
+        reaper_addr,
+        osc_manager::FeedbackOutputs {
+            play_state,
+            state_tx,
+            display_tx,
+            mixer_tx,
+            tracks_tx,
+        },
         shutdown_rx.clone(),
     ));
 

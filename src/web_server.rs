@@ -1,8 +1,8 @@
 use crate::osc_manager::{
-    MixerCommand, MixerState, ProjectState, TrackList, TrackState, BANK_SIZE,
+    MixerCommand, MixerState, ProjectState, ReaperStatus, TrackList, TrackState, BANK_SIZE,
 };
 use axum::extract::{FromRef, Path};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive};
 use axum::{
     extract::State,
@@ -22,6 +22,8 @@ use tracing::{info, warn};
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const MIXER_HTML: &str = include_str!("../static/mixer.html");
 const TRACKS_HTML: &str = include_str!("../static/tracks.html");
+/// `<reaper-status>` web component shared by every view.
+const REAPER_STATUS_JS: &str = include_str!("../static/reaper-status.js");
 
 /// Shared state for all routes.
 #[derive(Clone)]
@@ -61,6 +63,7 @@ struct DisplayStateDTO<'a> {
     name: &'a str,
     bpm: f32,
     is_playing: bool,
+    reaper: ReaperStatus,
 }
 
 impl<'a> From<&'a ProjectState> for DisplayStateDTO<'a> {
@@ -70,6 +73,7 @@ impl<'a> From<&'a ProjectState> for DisplayStateDTO<'a> {
             name: name.rfind('.').map_or(name, |idx| &name[..idx]),
             bpm: state.bpm,
             is_playing: state.is_playing,
+            reaper: state.reaper,
         }
     }
 }
@@ -129,6 +133,13 @@ async fn mixer_html() -> Html<&'static str> {
 
 async fn tracks_html() -> Html<&'static str> {
     Html(TRACKS_HTML)
+}
+
+async fn reaper_status_js() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        REAPER_STATUS_JS,
+    )
 }
 
 fn sse_from_watch<T, F>(
@@ -215,6 +226,7 @@ fn create_app(state: AppState) -> Router {
         .route("/mixer/events", get(mixer_sse_handler))
         .route("/tracks", get(tracks_html))
         .route("/tracks/events", get(tracks_sse_handler))
+        .route("/reaper-status.js", get(reaper_status_js))
         .route("/api/mixer/bank/next", post(bank_next))
         .route("/api/mixer/bank/prev", post(bank_prev))
         .route("/api/mixer/refresh", post(refresh))
@@ -256,6 +268,42 @@ mod tests {
     use rosc::{OscMessage, OscType};
     use tokio::sync::mpsc;
     use tower::ServiceExt; // Provides the `oneshot` method on `Router`
+
+    #[tokio::test]
+    async fn serves_reaper_status_component_used_by_every_view() {
+        let (_, display_rx) = watch::channel(ProjectState::default());
+        let app = test_app(display_rx);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/reaper-status.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("customElements.define(\"reaper-status\""));
+
+        for page in ["/", "/mixer", "/tracks"] {
+            let (status, html) = get_body(app.clone(), page).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                html.contains(r#"<script src="/reaper-status.js">"#),
+                "{page}"
+            );
+            assert!(html.contains("<reaper-status"), "{page}");
+        }
+    }
 
     /// Builds an [`AppState`] around `display_rx`, returning the mixer
     /// state sender and mixer command receiver for inspection.
@@ -591,6 +639,7 @@ mod tests {
                 name: "Updated Project".to_string(),
                 bpm: 128.0,
                 is_playing: true,
+                reaper: ReaperStatus::Ready,
             })
             .unwrap();
 
@@ -619,7 +668,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             initial.as_ref(),
-            b"data: {\"name\":\"Untitled Project\",\"bpm\":120.0,\"is_playing\":false}\n\n"
+            b"data: {\"name\":\"Untitled Project\",\"bpm\":120.0,\"is_playing\":false,\"reaper\":\"offline\"}\n\n"
         );
 
         state_tx
@@ -627,6 +676,7 @@ mod tests {
                 name: "Studio \"A\"".to_string(),
                 bpm: 128.0,
                 is_playing: true,
+                reaper: ReaperStatus::Ready,
             })
             .unwrap();
 
@@ -637,7 +687,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             updated.as_ref(),
-            b"data: {\"name\":\"Studio \\\"A\\\"\",\"bpm\":128.0,\"is_playing\":true}\n\n"
+            b"data: {\"name\":\"Studio \\\"A\\\"\",\"bpm\":128.0,\"is_playing\":true,\"reaper\":\"ready\"}\n\n"
         );
 
         drop(state_tx);

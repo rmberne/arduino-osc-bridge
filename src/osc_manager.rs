@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rosc::{OscMessage, OscPacket, OscType};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,16 @@ const ADDR_TITLE: &str = "/title";
 /// `send_project_tracks.lua` ReaScript (Reaper's OSC surface only reports
 /// one bank at a time).
 const ADDR_PROJECT_TRACKS: &str = "/project/tracks";
+/// Sent by `send_project_tracks.lua` when its script instance ends, which
+/// includes REAPER quitting.
+const ADDR_REAPER_QUIT: &str = "/reaper/quit";
+
+/// REAPER is considered gone after this long without any OSC from it.
+/// `send_project_tracks.lua` re-sends its track list every 5 s, so this
+/// tolerates a couple of missed heartbeats.
+pub const REAPER_TIMEOUT: Duration = Duration::from_secs(12);
+/// How often the inbound task checks for [`REAPER_TIMEOUT`].
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const ADDR_BANK_NEXT: &str = "/device/track/bank/+";
 const ADDR_BANK_PREV: &str = "/device/track/bank/-";
 /// "Control surface: Refresh all surfaces": makes Reaper re-send its full
@@ -53,12 +64,26 @@ pub enum TransportState {
     Stopped,
 }
 
+/// Whether REAPER is reachable and has a project open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaperStatus {
+    /// No OSC from REAPER yet, it quit, or it went silent for
+    /// [`REAPER_TIMEOUT`].
+    #[default]
+    Offline,
+    /// REAPER is running but no project is open.
+    NoProject,
+    Ready,
+}
+
 /// Maps Reaper's current project tab information
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectState {
     pub name: String,
     pub bpm: f32,
     pub is_playing: bool,
+    pub reaper: ReaperStatus,
 }
 
 impl Default for ProjectState {
@@ -67,6 +92,7 @@ impl Default for ProjectState {
             name: "Untitled Project".to_string(),
             bpm: 120.0,
             is_playing: false,
+            reaper: ReaperStatus::Offline,
         }
     }
 }
@@ -114,6 +140,15 @@ pub struct ProjectTrack {
     /// Whether the track feeds its parent / the master.
     pub main_send: bool,
     pub outputs: Vec<HardwareOutput>,
+}
+
+/// Payload of `/project/tracks`.
+#[derive(Debug, Deserialize)]
+struct ProjectTracksPayload {
+    /// `false` when REAPER shows an empty, never-saved project (e.g. after
+    /// closing the last project tab).
+    project_open: bool,
+    tracks: Vec<ProjectTrack>,
 }
 
 /// The full track list of the current project. `tracks` is `None` until
@@ -366,13 +401,36 @@ pub async fn run_mixer_outbound(
 /// of how (or whether) those events get relayed to any hardware.
 pub async fn run_inbound(
     listen_addr: SocketAddr,
-    play_state: PlayState,
-    state_tx: mpsc::Sender<TransportState>,
-    display_tx: watch::Sender<ProjectState>,
-    mixer_tx: watch::Sender<MixerState>,
-    tracks_tx: watch::Sender<TrackList>,
+    reaper_addr: SocketAddr,
+    outputs: FeedbackOutputs,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    run_inbound_with_timeout(listen_addr, reaper_addr, outputs, REAPER_TIMEOUT, shutdown).await
+}
+
+/// Owned versions of everything REAPER feedback updates.
+pub struct FeedbackOutputs {
+    pub play_state: PlayState,
+    pub state_tx: mpsc::Sender<TransportState>,
+    pub display_tx: watch::Sender<ProjectState>,
+    pub mixer_tx: watch::Sender<MixerState>,
+    pub tracks_tx: watch::Sender<TrackList>,
+}
+
+async fn run_inbound_with_timeout(
+    listen_addr: SocketAddr,
+    reaper_addr: SocketAddr,
+    outputs: FeedbackOutputs,
+    reaper_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let FeedbackOutputs {
+        play_state,
+        state_tx,
+        display_tx,
+        mixer_tx,
+        tracks_tx,
+    } = outputs;
     let socket = UdpSocket::bind(listen_addr).await?;
     info!(addr = %listen_addr, "Listening for OSC feedback from Reaper");
 
@@ -385,14 +443,32 @@ pub async fn run_inbound(
     };
     // Bank changes produce large bundles; size for the max UDP payload.
     let mut buf = vec![0u8; 65_536];
+    let mut last_packet = tokio::time::Instant::now();
+    let mut liveness = tokio::time::interval(LIVENESS_CHECK_INTERVAL.min(reaper_timeout / 4));
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             result = socket.recv_from(&mut buf) => {
                 let (size, src) = result?;
                 debug!(bytes = size, from = %src, "Received UDP packet");
                 match rosc::decoder::decode_udp(&buf[..size]) {
-                    Ok((_, packet)) => handle_packet(packet, &sinks).await,
+                    Ok((_, packet)) => {
+                        last_packet = tokio::time::Instant::now();
+                        if !contains_address(&packet, ADDR_REAPER_QUIT) && mark_alive(&sinks) {
+                            // Repopulate tempo, transport and mixer state.
+                            request_refresh(&socket, reaper_addr).await;
+                        }
+                        handle_packet(packet, &sinks).await;
+                    }
                     Err(e) => warn!(error = ?e, "Failed to decode OSC packet from Reaper"),
+                }
+            }
+            _ = liveness.tick() => {
+                if last_packet.elapsed() >= reaper_timeout
+                    && sinks.display_tx.borrow().reaper != ReaperStatus::Offline
+                {
+                    warn!(timeout = ?reaper_timeout, "No OSC from REAPER, marking it offline");
+                    set_reaper_status(ReaperStatus::Offline, &sinks).await;
                 }
             }
             result = shutdown.changed() => {
@@ -405,6 +481,67 @@ pub async fn run_inbound(
     }
 
     Ok(())
+}
+
+/// Returns `true` if `packet` (or any message nested in it) targets `addr`.
+fn contains_address(packet: &OscPacket, addr: &str) -> bool {
+    match packet {
+        OscPacket::Message(msg) => msg.addr == addr,
+        OscPacket::Bundle(bundle) => bundle.content.iter().any(|p| contains_address(p, addr)),
+    }
+}
+
+/// Called for every packet from REAPER. Returns `true` if REAPER just came
+/// back online, in which case the caller should request a full refresh.
+pub(crate) fn mark_alive(sinks: &FeedbackSinks<'_>) -> bool {
+    let came_online = sinks.display_tx.send_if_modified(|state| {
+        if state.reaper == ReaperStatus::Offline {
+            // Assume a project until send_project_tracks.lua says otherwise.
+            state.reaper = ReaperStatus::Ready;
+            true
+        } else {
+            false
+        }
+    });
+    if came_online {
+        info!("REAPER is online");
+    }
+    came_online
+}
+
+async fn request_refresh(socket: &UdpSocket, reaper_addr: SocketAddr) {
+    let packet = OscPacket::Message(MixerCommand::Refresh.to_osc());
+    if send_packet(socket, reaper_addr, &packet).await {
+        debug!("Requested a full state refresh from REAPER");
+    }
+}
+
+/// Updates [`ReaperStatus`]. Leaving [`ReaperStatus::Ready`] clears all
+/// project-derived state so no view keeps showing stale data, and stops the
+/// transport so hardware doesn't stay in "playing".
+pub(crate) async fn set_reaper_status(status: ReaperStatus, sinks: &FeedbackSinks<'_>) {
+    let previous = sinks.display_tx.borrow().reaper;
+    if previous == status {
+        return;
+    }
+    info!(?previous, ?status, "REAPER status changed");
+
+    if status == ReaperStatus::Ready {
+        sinks.display_tx.send_modify(|state| state.reaper = status);
+        return;
+    }
+
+    let was_playing = sinks.display_tx.borrow().is_playing;
+    sinks.display_tx.send_replace(ProjectState {
+        reaper: status,
+        ..ProjectState::default()
+    });
+    sinks.mixer_tx.send_replace(MixerState::default());
+    sinks.tracks_tx.send_replace(TrackList::default());
+    sinks.play_state.store(false, Ordering::Relaxed);
+    if was_playing {
+        send_transport_state(sinks.state_tx, TransportState::Stopped).await;
+    }
 }
 
 /// Everything Reaper feedback can update.
@@ -477,9 +614,20 @@ pub(crate) async fn handle_message(msg: OscMessage, sinks: &FeedbackSinks<'_>) {
                 display_tx.send_modify(|state| state.name.clone_from(name));
             }
         }
+        ADDR_REAPER_QUIT => set_reaper_status(ReaperStatus::Offline, sinks).await,
         ADDR_PROJECT_TRACKS => match msg.args.first() {
-            Some(OscType::String(json)) => match serde_json::from_str::<Vec<ProjectTrack>>(json) {
-                Ok(tracks) => {
+            Some(OscType::String(json)) => match serde_json::from_str::<ProjectTracksPayload>(json)
+            {
+                Ok(ProjectTracksPayload {
+                    project_open,
+                    tracks,
+                }) => {
+                    let status = if project_open {
+                        ReaperStatus::Ready
+                    } else {
+                        ReaperStatus::NoProject
+                    };
+                    set_reaper_status(status, sinks).await;
                     // The script re-sends periodically; only notify on change.
                     tracks_tx.send_if_modified(|list| {
                         if list.tracks.as_ref() == Some(&tracks) {
@@ -631,12 +779,217 @@ mod tests {
         }
     }
 
-    const TRACKS_JSON: &str = r##"[
+    const TRACKS_JSON: &str = r##"{"project_open":true,"tracks":[
         {"number":1,"name":"_Drums","depth":0,"is_folder":true,"color":"#ff0000","muted":false,
          "volume_db":0.0,"main_send":true,"outputs":[]},
         {"number":2,"name":"Kick","depth":1,"is_folder":false,"color":null,"muted":true,
          "volume_db":null,"main_send":false,"outputs":[{"first":3,"count":2}]}
-    ]"##;
+    ]}"##;
+
+    /// Owns every sink so tests can build [`FeedbackSinks`] and inspect state.
+    struct Harness {
+        play_state: PlayState,
+        state_tx: mpsc::Sender<TransportState>,
+        state_rx: mpsc::Receiver<TransportState>,
+        display_tx: watch::Sender<ProjectState>,
+        mixer_tx: watch::Sender<MixerState>,
+        tracks_tx: watch::Sender<TrackList>,
+    }
+
+    impl Harness {
+        fn new(initial: ProjectState) -> Self {
+            let (state_tx, state_rx) = mpsc::channel(4);
+            Self {
+                play_state: new_play_state(),
+                state_tx,
+                state_rx,
+                display_tx: watch::channel(initial).0,
+                mixer_tx: watch::channel(MixerState::default()).0,
+                tracks_tx: watch::channel(TrackList::default()).0,
+            }
+        }
+
+        fn sinks(&self) -> FeedbackSinks<'_> {
+            FeedbackSinks {
+                play_state: &self.play_state,
+                state_tx: &self.state_tx,
+                display_tx: &self.display_tx,
+                mixer_tx: &self.mixer_tx,
+                tracks_tx: &self.tracks_tx,
+            }
+        }
+
+        /// A "ready" harness with REAPER playing and every view populated.
+        async fn populated() -> Self {
+            let h = Self::new(ProjectState {
+                name: "Live Set".into(),
+                bpm: 98.0,
+                is_playing: true,
+                reaper: ReaperStatus::Ready,
+            });
+            h.play_state.store(true, Ordering::Relaxed);
+            h.mixer_tx.send_modify(|m| m.tracks[0].name = "Bass".into());
+            handle_message(
+                msg("/project/tracks", OscType::String(TRACKS_JSON.into())),
+                &h.sinks(),
+            )
+            .await;
+            assert!(h.tracks_tx.borrow().tracks.is_some());
+            h
+        }
+
+        fn assert_cleared(&mut self, status: ReaperStatus) {
+            assert_eq!(
+                *self.display_tx.borrow(),
+                ProjectState {
+                    reaper: status,
+                    ..ProjectState::default()
+                }
+            );
+            assert_eq!(*self.mixer_tx.borrow(), MixerState::default());
+            assert!(!self.play_state.load(Ordering::Relaxed));
+            assert_eq!(self.state_rx.try_recv(), Ok(TransportState::Stopped));
+        }
+    }
+
+    #[tokio::test]
+    async fn reaper_quit_clears_all_state_and_stops_transport() {
+        let mut h = Harness::populated().await;
+        handle_message(msg("/reaper/quit", OscType::String("".into())), &h.sinks()).await;
+        h.assert_cleared(ReaperStatus::Offline);
+        assert_eq!(*h.tracks_tx.borrow(), TrackList::default());
+    }
+
+    #[tokio::test]
+    async fn closed_project_clears_state_and_reports_no_project() {
+        let mut h = Harness::populated().await;
+        let payload = r#"{"project_open":false,"tracks":[]}"#;
+        handle_message(
+            msg("/project/tracks", OscType::String(payload.into())),
+            &h.sinks(),
+        )
+        .await;
+        h.assert_cleared(ReaperStatus::NoProject);
+        assert_eq!(h.tracks_tx.borrow().tracks, Some(vec![]));
+
+        // Opening a project again makes REAPER ready.
+        handle_message(
+            msg("/project/tracks", OscType::String(TRACKS_JSON.into())),
+            &h.sinks(),
+        )
+        .await;
+        assert_eq!(h.display_tx.borrow().reaper, ReaperStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn going_offline_while_stopped_emits_no_transport_event() {
+        let mut h = Harness::new(ProjectState {
+            reaper: ReaperStatus::Ready,
+            ..ProjectState::default()
+        });
+        set_reaper_status(ReaperStatus::Offline, &h.sinks()).await;
+        assert_eq!(h.display_tx.borrow().reaper, ReaperStatus::Offline);
+        assert!(h.state_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn first_packet_after_offline_marks_reaper_ready_once() {
+        let h = Harness::new(ProjectState::default());
+        assert!(
+            mark_alive(&h.sinks()),
+            "offline -> ready requests a refresh"
+        );
+        assert_eq!(h.display_tx.borrow().reaper, ReaperStatus::Ready);
+        assert!(!mark_alive(&h.sinks()), "already ready");
+
+        let h = Harness::new(ProjectState {
+            reaper: ReaperStatus::NoProject,
+            ..ProjectState::default()
+        });
+        assert!(
+            !mark_alive(&h.sinks()),
+            "packets don't imply an open project"
+        );
+        assert_eq!(h.display_tx.borrow().reaper, ReaperStatus::NoProject);
+    }
+
+    #[test]
+    fn detects_quit_message_inside_bundles() {
+        let bundle = OscPacket::Bundle(rosc::OscBundle {
+            timetag: (0, 1).into(),
+            content: vec![
+                OscPacket::Message(msg("/tempo/raw", OscType::Float(120.0))),
+                OscPacket::Message(msg("/reaper/quit", OscType::String("".into()))),
+            ],
+        });
+        assert!(contains_address(&bundle, ADDR_REAPER_QUIT));
+        assert!(!contains_address(
+            &OscPacket::Message(msg("/play", OscType::Float(1.0))),
+            ADDR_REAPER_QUIT
+        ));
+    }
+
+    #[tokio::test]
+    async fn inbound_task_goes_online_requests_refresh_and_times_out() {
+        // Fake REAPER: receives the bridge's refresh request.
+        let reaper = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr: SocketAddr = {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        };
+        let (state_tx, _state_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = watch::channel(ProjectState::default());
+        let (mixer_tx, _) = watch::channel(MixerState::default());
+        let (tracks_tx, _) = watch::channel(TrackList::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let timeout = Duration::from_millis(300);
+        let task = tokio::spawn(run_inbound_with_timeout(
+            listen_addr,
+            reaper.local_addr().unwrap(),
+            FeedbackOutputs {
+                play_state: new_play_state(),
+                state_tx,
+                display_tx,
+                mixer_tx,
+                tracks_tx,
+            },
+            timeout,
+            shutdown_rx,
+        ));
+
+        let packet = rosc::encoder::encode(&OscPacket::Message(msg(
+            "/tempo/raw",
+            OscType::Float(120.0),
+        )))
+        .unwrap();
+        // The task may not be bound yet; retry until it answers.
+        let mut buf = [0u8; 256];
+        let size = loop {
+            reaper.send_to(&packet, listen_addr).await.unwrap();
+            if let Ok(Ok((size, _))) =
+                tokio::time::timeout(Duration::from_millis(50), reaper.recv_from(&mut buf)).await
+            {
+                break size;
+            }
+        };
+        let (_, refresh) = rosc::decoder::decode_udp(&buf[..size]).unwrap();
+        assert_eq!(
+            refresh,
+            OscPacket::Message(msg("/action/41743", OscType::Float(1.0)))
+        );
+        assert_eq!(display_rx.borrow_and_update().reaper, ReaperStatus::Ready);
+
+        // Silence for longer than the timeout marks REAPER offline.
+        tokio::time::timeout(timeout * 4, display_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(display_rx.borrow().reaper, ReaperStatus::Offline);
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn project_tracks_payload_replaces_track_list_only_when_changed() {
@@ -981,6 +1334,7 @@ mod tests {
                 name: "Window Title".to_string(),
                 bpm: 134.5,
                 is_playing: true,
+                reaper: ReaperStatus::Offline,
             }
         );
         assert_eq!(transport_rx.recv().await, Some(TransportState::Playing));
@@ -994,6 +1348,7 @@ mod tests {
             name: "Existing Project".to_string(),
             bpm: 110.0,
             is_playing: false,
+            reaper: ReaperStatus::Ready,
         };
         let (display_tx, display_rx) = watch::channel(initial.clone());
 
