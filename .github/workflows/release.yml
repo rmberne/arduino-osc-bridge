@@ -59,6 +59,18 @@ jobs:
             > "payload/Library/LaunchDaemons/${PKG_ID}.plist"
           plutil -lint "payload/Library/LaunchDaemons/${PKG_ID}.plist"
 
+      - name: Stage REAPER scripts
+        # postinstall copies these into each user's REAPER Scripts folder.
+        run: |
+          SHARE_DIR="payload/Library/Application Support/${BIN_NAME}/reascripts"
+          mkdir -p "$SHARE_DIR"
+          for f in __startup.lua send_project_name.lua send_project_tracks.lua; do
+            test -f "reascripts/$f" || { echo "missing reascripts/$f"; exit 1; }
+            cp "reascripts/$f" "$SHARE_DIR/"
+          done
+          chmod 644 "$SHARE_DIR"/*.lua
+          grep -qF '@arduino-osc-bridge-launcher@' "$SHARE_DIR/__startup.lua"
+
       - name: Stage postinstall script
         run: |
           mkdir -p scripts

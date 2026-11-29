@@ -3,6 +3,15 @@ set -e
 
 PLIST="/Library/LaunchDaemons/@PKG_ID@.plist"
 BIN="/usr/local/bin/@BIN_NAME@"
+# The payload stages the ReaScripts here; they're then copied into each
+# user's REAPER Scripts folder below.
+SHARE_DIR="/Library/Application Support/@BIN_NAME@/reascripts"
+
+LAUNCHER_MARKER="@arduino-osc-bridge-launcher@"
+BLOCK_BEGIN="-- >>> arduino-osc-bridge >>>"
+BLOCK_END="-- <<< arduino-osc-bridge <<<"
+# Name used for our launcher when the user already has their own __startup.lua.
+ALT_LAUNCHER="arduino_osc_bridge_startup.lua"
 
 chown root:wheel "$BIN" "$PLIST"
 chmod 755 "$BIN"
@@ -10,5 +19,83 @@ chmod 644 "$PLIST"
 
 launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
 launchctl bootstrap system "$PLIST"
+
+# --- ReaScripts -------------------------------------------------------------
+
+install_file() {
+    # install_file <src> <dest> <owner>
+    cp -f "$1" "$2" && chown "$3" "$2" && chmod 644 "$2"
+}
+
+install_reascripts_for_user() {
+    user="$1"
+    home="$2"
+    reaper_dir="$home/Library/Application Support/REAPER"
+    scripts_dir="$reaper_dir/Scripts"
+    group=$(id -gn "$user" 2>/dev/null || echo staff)
+    owner="$user:$group"
+
+    if [ ! -d "$scripts_dir" ]; then
+        mkdir -p "$scripts_dir" || return 1
+        # Don't leave root-owned folders in the user's Library.
+        chown "$owner" "$reaper_dir" "$scripts_dir" || return 1
+    fi
+
+    for f in send_project_name.lua send_project_tracks.lua; do
+        install_file "$SHARE_DIR/$f" "$scripts_dir/$f" "$owner" || return 1
+    done
+
+    startup="$scripts_dir/__startup.lua"
+    if [ ! -f "$startup" ] || grep -qF -e "$LAUNCHER_MARKER" "$startup"; then
+        # Missing, or ours: install/update it.
+        install_file "$SHARE_DIR/__startup.lua" "$startup" "$owner" || return 1
+        rm -f "$scripts_dir/$ALT_LAUNCHER"
+    elif grep -qE 'send_project_(name|tracks)\.lua' "$startup" \
+        && ! grep -qF -e "$BLOCK_BEGIN" "$startup"; then
+        # A manually copied, older version of our launcher (no marker).
+        # Keep a backup in case it was customised, then replace it.
+        cp -p "$startup" "$startup.bak.$(date +%Y%m%d%H%M%S)" || return 1
+        install_file "$SHARE_DIR/__startup.lua" "$startup" "$owner" || return 1
+        rm -f "$scripts_dir/$ALT_LAUNCHER"
+    else
+        # The user's own __startup.lua: leave it alone apart from a small,
+        # idempotent block that runs our launcher.
+        install_file "$SHARE_DIR/__startup.lua" "$scripts_dir/$ALT_LAUNCHER" "$owner" || return 1
+        if ! grep -qF -e "$BLOCK_BEGIN" "$startup"; then
+            {
+                printf '\n%s\n' "$BLOCK_BEGIN"
+                printf '%s\n' "-- Added by the arduino-osc-bridge installer. Starts the bridge's ReaScripts."
+                printf '%s\n' "do"
+                printf '%s\n' "    local ok, err = pcall(dofile, reaper.GetResourcePath() .. \"/Scripts/$ALT_LAUNCHER\")"
+                printf '%s\n' "    if not ok then reaper.ShowConsoleMsg(\"arduino-osc-bridge: \" .. tostring(err) .. \"\\n\") end"
+                printf '%s\n' "end"
+                printf '%s\n' "$BLOCK_END"
+            } >> "$startup" || return 1
+        fi
+    fi
+
+    echo "Installed ReaScripts into $scripts_dir"
+}
+
+# Install for the logged-in user (creating the REAPER folder if needed, so it
+# works even if REAPER hasn't been launched yet) and update every other user
+# that already has a REAPER folder.
+CONSOLE_USER=$(stat -f%Su /dev/console 2>/dev/null || true)
+
+for home in /Users/*; do
+    [ -d "$home" ] || continue
+    user=$(basename "$home")
+    [ "$user" = "Shared" ] && continue
+    id "$user" >/dev/null 2>&1 || continue
+    if [ "$user" = "$CONSOLE_USER" ] || [ -d "$home/Library/Application Support/REAPER" ]; then
+        # A failure for one user shouldn't abort the whole install.
+        install_reascripts_for_user "$user" "$home" \
+            || echo "WARNING: failed to install ReaScripts for $user" >&2
+    fi
+done
+
+if pgrep -xq REAPER 2>/dev/null; then
+    echo "REAPER is running: restart it to load the updated ReaScripts."
+fi
 
 exit 0

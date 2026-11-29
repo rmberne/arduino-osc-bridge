@@ -211,11 +211,14 @@ pub enum MixerCommand {
     SetMute { slot: usize, muted: bool },
     /// Solo or unsolo slot `slot` (1-based).
     SetSolo { slot: usize, soloed: bool },
+    /// Switch project tabs by a signed offset (`> 0` = next tab, `< 0` = previous tab).
+    SwitchTab { steps: isize },
 }
 
 impl MixerCommand {
-    /// The OSC packet to send to Reaper. `Refresh` is a bundle so its
-    /// messages arrive together and in order.
+    /// The OSC packet to send to Reaper. Multi-message commands (`Refresh`,
+    /// multi-step `SwitchTab`) are bundles so their messages arrive together
+    /// and in order.
     pub fn to_packet(self) -> OscPacket {
         let (addr, args) = match self {
             MixerCommand::Refresh => {
@@ -248,6 +251,25 @@ impl MixerCommand {
                 format!("/track/{slot}/solo"),
                 vec![OscType::Float(if soloed { 1.0 } else { 0.0 })],
             ),
+            MixerCommand::SwitchTab { steps } => {
+                let addr = if steps >= 0 {
+                    ACTION_NEXT_TAB
+                } else {
+                    ACTION_PREV_TAB
+                };
+                let count = steps.unsigned_abs();
+                let make_msg = || OscMessage {
+                    addr: addr.to_string(),
+                    args: vec![OscType::Float(1.0)],
+                };
+                if count == 1 {
+                    return OscPacket::Message(make_msg());
+                }
+                return OscPacket::Bundle(OscBundle {
+                    timetag: (0, 1).into(), // "immediately"
+                    content: (0..count).map(|_| OscPacket::Message(make_msg())).collect(),
+                });
+            }
         };
         OscPacket::Message(OscMessage { addr, args })
     }
@@ -452,6 +474,9 @@ pub async fn run_mixer_outbound(
                     info!("Mixer command channel closed, stopping OSC mixer outbound task");
                     break;
                 };
+                if matches!(command, MixerCommand::SwitchTab { steps: 0 }) {
+                    continue;
+                }
                 let packet = command.to_packet();
                 if send_packet(&socket, target_addr, &packet).await {
                     debug!(?command, target = %target_addr, "Forwarded mixer command to Reaper");
@@ -1762,5 +1787,40 @@ mod tests {
             feed_message(bad, &play_state, &state_tx, &display_tx).await;
         }
         assert_eq!(*display_rx.borrow(), before);
+    }
+
+    #[test]
+    fn switch_tab_command_maps_to_next_and_prev_tab_actions() {
+        assert_eq!(
+            single(MixerCommand::SwitchTab { steps: 1 }.to_packet()),
+            msg(ACTION_NEXT_TAB, OscType::Float(1.0))
+        );
+        assert_eq!(
+            single(MixerCommand::SwitchTab { steps: -1 }.to_packet()),
+            msg(ACTION_PREV_TAB, OscType::Float(1.0))
+        );
+
+        match (MixerCommand::SwitchTab { steps: 3 }).to_packet() {
+            OscPacket::Bundle(bundle) => assert_eq!(
+                bundle.content,
+                vec![
+                    OscPacket::Message(msg(ACTION_NEXT_TAB, OscType::Float(1.0))),
+                    OscPacket::Message(msg(ACTION_NEXT_TAB, OscType::Float(1.0))),
+                    OscPacket::Message(msg(ACTION_NEXT_TAB, OscType::Float(1.0))),
+                ]
+            ),
+            other => panic!("expected bundle, got {other:?}"),
+        }
+
+        match (MixerCommand::SwitchTab { steps: -2 }).to_packet() {
+            OscPacket::Bundle(bundle) => assert_eq!(
+                bundle.content,
+                vec![
+                    OscPacket::Message(msg(ACTION_PREV_TAB, OscType::Float(1.0))),
+                    OscPacket::Message(msg(ACTION_PREV_TAB, OscType::Float(1.0))),
+                ]
+            ),
+            other => panic!("expected bundle, got {other:?}"),
+        }
     }
 }

@@ -36,16 +36,50 @@
         }
 
         .project-tab {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45em;
+            font-family: inherit;
             font-size: clamp(0.95rem, 3vw, 1.6rem);
             font-weight: 600;
-            color: #a1a1aa;
+            color: #d4d4d8;
             background-color: #18181b;
-            border: 1px solid #27272a;
+            border: 1px solid #3f3f46;
             border-radius: 10px;
             padding: clamp(0.35rem, 1vw, 0.6rem) clamp(0.7rem, 2vw, 1.1rem);
             line-height: 1.2;
             overflow-wrap: anywhere;
-            transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
+            -webkit-user-select: none;
+            user-select: none;
+            transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+        }
+
+        .project-tab:not(:disabled):hover,
+        .project-tab:not(:disabled):focus-visible {
+            background-color: #27272a;
+            border-color: #71717a;
+            color: #fafafa;
+            outline: none;
+        }
+
+        .project-tab:not(:disabled):active {
+            background-color: #3f3f46;
+        }
+
+        .project-tab:disabled:not(.active):not(.switching) {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+
+        .project-tab.switching {
+            background-color: #27272a;
+            color: #fafafa;
+            border-color: #f59e0b;
+            opacity: 1;
+            cursor: progress;
+            animation: pulse-border 1.2s ease-in-out infinite;
         }
 
         .project-tab.active {
@@ -53,6 +87,104 @@
             color: #000;
             border-color: #fafafa;
             font-weight: 800;
+            opacity: 1;
+            cursor: default;
+        }
+
+        .spinner {
+            display: inline-block;
+            width: 0.85em;
+            height: 0.85em;
+            border: 2.5px solid currentColor;
+            border-right-color: transparent;
+            border-radius: 50%;
+            flex: none;
+            animation: spin 0.75s linear infinite;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+
+        @keyframes pulse-border {
+            0%, 100% {
+                border-color: #f59e0b;
+            }
+            50% {
+                border-color: #78350f;
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .spinner {
+                animation: none;
+                border-style: dotted;
+            }
+
+            .project-tab.switching {
+                animation: none;
+            }
+        }
+
+        .confirm-dialog {
+            background-color: #18181b;
+            color: #fafafa;
+            border: 1px solid #3f3f46;
+            border-radius: 16px;
+            padding: clamp(1.25rem, 4vw, 2rem);
+            width: min(90vw, 28rem);
+            box-sizing: border-box;
+        }
+
+        .confirm-dialog::backdrop {
+            background-color: rgba(0, 0, 0, 0.8);
+        }
+
+        .confirm-title {
+            margin: 0 0 0.5rem;
+            font-size: clamp(1.25rem, 4vw, 1.75rem);
+            font-weight: 800;
+        }
+
+        .confirm-target {
+            margin: 0 0 1.5rem;
+            font-size: clamp(1rem, 3vw, 1.35rem);
+            color: #d4d4d8;
+            overflow-wrap: anywhere;
+        }
+
+        .confirm-actions {
+            display: flex;
+            gap: 0.75rem;
+        }
+
+        .confirm-btn {
+            font: inherit;
+            font-size: clamp(1rem, 3vw, 1.25rem);
+            font-weight: 700;
+            padding: 0.75rem 1.25rem;
+            border: 0;
+            border-radius: 10px;
+            cursor: pointer;
+            flex: 1 1 0;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .confirm-btn.cancel {
+            background-color: #27272a;
+            color: #fafafa;
+        }
+
+        .confirm-btn.confirm {
+            background-color: #fafafa;
+            color: #000;
+        }
+
+        .confirm-btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
         }
 
         .tempo {
@@ -73,11 +205,16 @@
         }
 
         .status {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.55em;
             font-size: clamp(1.5rem, 6vw, 3rem);
             font-weight: 800;
             text-align: center;
             padding: 1rem;
             border-radius: 12px;
+            overflow-wrap: anywhere;
         }
 
         .playing {
@@ -88,12 +225,27 @@
             background-color: #27272a;
             color: #71717a;
         }
+
+        .status.switching {
+            background-color: #451a03;
+            color: #fde68a;
+            box-shadow: inset 0 0 0 2px #f59e0b;
+            font-size: clamp(1.1rem, 4.5vw, 2.25rem);
+        }
     </style>
 </head>
 <body>
 <nav id="project-tabs" class="project-tabs" aria-label="Open projects"></nav>
 <div class="tempo"><span id="tempo-value">---</span> <span class="tempo-unit">BPM</span></div>
 <div id="status" class="status stopped">STOPPED</div>
+<dialog id="switch-dialog" class="confirm-dialog" aria-labelledby="switch-dialog-title">
+    <h2 id="switch-dialog-title" class="confirm-title">Switch project?</h2>
+    <p id="switch-dialog-target" class="confirm-target"></p>
+    <div class="confirm-actions">
+        <button type="button" id="switch-cancel" class="confirm-btn cancel">Cancel</button>
+        <button type="button" id="switch-confirm" class="confirm-btn confirm">Switch</button>
+    </div>
+</dialog>
 <reaper-status fullscreen></reaper-status>
 
 <script>
@@ -105,12 +257,39 @@
     const elTabs = document.getElementById("project-tabs");
     const elTempo = document.getElementById("tempo-value");
     const elStatus = document.getElementById("status");
+    const elDialog = document.getElementById("switch-dialog");
+    const elDialogTarget = document.getElementById("switch-dialog-target");
+    const elSwitchCancel = document.getElementById("switch-cancel");
+    const elSwitchConfirm = document.getElementById("switch-confirm");
+
+    const SWITCH_TIMEOUT_MS = 12000;
 
     let isPlaying = false;
     let currentBpm = 120;
     let beatIntervalId = null;
     let flashTimeoutId = null;
     let lastTabsKey = "";
+    let currentActiveTab = null;
+    let pendingSwitch = null;
+    let switchingTo = null;
+
+    if (elSwitchCancel) {
+        elSwitchCancel.addEventListener("click", closeSwitchConfirm);
+    }
+    if (elSwitchConfirm) {
+        elSwitchConfirm.addEventListener("click", confirmSwitch);
+    }
+    if (elDialog) {
+        elDialog.addEventListener("cancel", (event) => {
+            event.preventDefault();
+            closeSwitchConfirm();
+        });
+        elDialog.addEventListener("click", (event) => {
+            if (event.target === elDialog) {
+                closeSwitchConfirm();
+            }
+        });
+    }
 
     // Open SSE connection to the Axum route
     const evtSource = new EventSource("/events");
@@ -126,13 +305,41 @@
                 return;
             }
 
-            // 1. Update Open Project Tabs
+            // 1. Update Transport State (Playing vs Stopped) first so tab lock state is current
+            if (typeof data.is_playing === "boolean" && data.is_playing !== isPlaying) {
+                isPlaying = data.is_playing;
+                if (isPlaying) {
+                    closeSwitchConfirm();
+                    clearSwitching();
+                }
+                updateTransportUI(isPlaying);
+                syncTabInteractivity();
+            }
+
+            // 2. Update Open Project Tabs
             const hasTabs = Array.isArray(data.tabs) && data.tabs.length > 0;
+            const canSwitch = hasTabs && typeof data.active_tab === "number";
             const tabs = hasTabs ? data.tabs : [data.name || "Untitled Project"];
             const activeTab = hasTabs ? data.active_tab : 0;
-            renderTabs(tabs, activeTab);
+            currentActiveTab = canSwitch ? activeTab : null;
+            if (pendingSwitch && (
+                !canSwitch
+                || pendingSwitch.index === activeTab
+                || (tabs[pendingSwitch.index] || "Untitled Project") !== pendingSwitch.name
+            )) {
+                closeSwitchConfirm();
+            }
+            if (switchingTo && (
+                !canSwitch
+                || activeTab === switchingTo.index
+                || activeTab !== switchingTo.fromActive
+                || (tabs[switchingTo.index] || "Untitled Project") !== switchingTo.name
+            )) {
+                clearSwitching();
+            }
+            renderTabs(tabs, activeTab, canSwitch);
 
-            // 2. Update Tempo (BPM)
+            // 3. Update Tempo (BPM)
             if (data.bpm && data.bpm !== currentBpm) {
                 currentBpm = data.bpm;
                 if (elTempo) {
@@ -145,47 +352,144 @@
             } else if (elTempo && elTempo.innerText === "---") {
                 elTempo.innerText = data.bpm ? data.bpm.toFixed(1) : "120.0";
             }
-
-            // 3. Update Transport State (Playing vs Stopped)
-            if (typeof data.is_playing === "boolean" && data.is_playing !== isPlaying) {
-                isPlaying = data.is_playing;
-                updateTransportUI(isPlaying);
-            }
         } catch (err) {
             console.error("Failed to parse SSE payload:", err);
         }
     };
 
     evtSource.onerror = (err) => {
+        closeSwitchConfirm();
+        clearSwitching();
         console.warn("SSE connection interrupted. Browser will automatically retry...", err);
     };
 
-    function renderTabs(tabs, activeTab) {
+    function renderTabs(tabs, activeTab, canSwitch) {
         if (!elTabs) return;
-        const key = JSON.stringify([tabs, activeTab]);
+        const key = JSON.stringify([tabs, activeTab, canSwitch]);
         if (key === lastTabsKey) return;
         lastTabsKey = key;
 
         const fragment = document.createDocumentFragment();
         let activeEl = null;
         tabs.forEach((tabName, index) => {
-            const el = document.createElement("div");
+            const btn = document.createElement("button");
+            btn.type = "button";
             const isActive = index === activeTab;
-            el.className = isActive ? "project-tab active" : "project-tab";
+            const displayName = tabName || "Untitled Project";
+            btn.className = isActive ? "project-tab active" : "project-tab";
+            btn.dataset.index = String(index);
+            btn.dataset.name = displayName;
+            btn.textContent = displayName;
             if (isActive) {
-                el.setAttribute("aria-current", "true");
-                activeEl = el;
+                btn.setAttribute("aria-current", "true");
+                btn.disabled = true;
+                activeEl = btn;
+            } else if (canSwitch) {
+                btn.dataset.switchable = "true";
+                btn.addEventListener("click", () => openSwitchConfirm(index, displayName));
+            } else {
+                btn.disabled = true;
             }
-            el.textContent = tabName || "Untitled Project";
-            fragment.appendChild(el);
+            fragment.appendChild(btn);
         });
         elTabs.replaceChildren(fragment);
+        syncTabInteractivity();
         if (activeEl) {
             activeEl.scrollIntoView({block: "nearest", inline: "center", behavior: "smooth"});
         }
     }
 
+    function syncTabInteractivity() {
+        if (!elTabs) return;
+        const locked = isPlaying || switchingTo !== null;
+        for (const btn of elTabs.querySelectorAll(".project-tab[data-switchable]")) {
+            const idx = Number(btn.dataset.index);
+            const isSwitchingTarget = switchingTo !== null && idx === switchingTo.index;
+            btn.classList.toggle("switching", isSwitchingTarget);
+            btn.disabled = locked;
+            if (isSwitchingTarget) {
+                btn.setAttribute("aria-busy", "true");
+                btn.title = `Switching to ${btn.dataset.name}…`;
+                if (!btn.querySelector(".spinner")) {
+                    const spinner = document.createElement("span");
+                    spinner.className = "spinner";
+                    spinner.setAttribute("aria-hidden", "true");
+                    btn.prepend(spinner);
+                }
+            } else {
+                btn.removeAttribute("aria-busy");
+                const spinner = btn.querySelector(".spinner");
+                if (spinner) spinner.remove();
+                btn.title = isPlaying
+                    ? "Stop playback to switch projects"
+                    : switchingTo
+                        ? "Switching project…"
+                        : "";
+            }
+        }
+    }
+
+    function openSwitchConfirm(index, name) {
+        if (isPlaying || switchingTo || !elDialog || !elDialogTarget || !elSwitchConfirm) return;
+        pendingSwitch = {index, name};
+        elDialogTarget.textContent = `Switch to "${name}"?`;
+        elSwitchConfirm.disabled = false;
+        if (!elDialog.open) {
+            elDialog.showModal();
+        }
+    }
+
+    function closeSwitchConfirm() {
+        pendingSwitch = null;
+        if (elDialog && elDialog.open) {
+            elDialog.close();
+        }
+    }
+
+    function startSwitching(index, name) {
+        clearSwitching();
+        switchingTo = {
+            index,
+            name,
+            fromActive: currentActiveTab,
+            timerId: setTimeout(clearSwitching, SWITCH_TIMEOUT_MS),
+        };
+        syncTabInteractivity();
+        updateTransportUI(isPlaying);
+    }
+
+    function clearSwitching() {
+        if (!switchingTo) return;
+        clearTimeout(switchingTo.timerId);
+        switchingTo = null;
+        syncTabInteractivity();
+        updateTransportUI(isPlaying);
+    }
+
+    async function confirmSwitch() {
+        if (!pendingSwitch || isPlaying) {
+            closeSwitchConfirm();
+            return;
+        }
+        const {index, name} = pendingSwitch;
+        closeSwitchConfirm();
+        startSwitching(index, name);
+        try {
+            const res = await fetch(`/api/project/tabs/${index}`, {method: "POST"});
+            if (!res.ok) {
+                console.warn("Failed to switch project tab:", res.status);
+                clearSwitching();
+            }
+        } catch (err) {
+            console.error("Failed to send tab switch request:", err);
+            clearSwitching();
+        }
+    }
+
     function resetDisplay() {
+        closeSwitchConfirm();
+        clearSwitching();
+        currentActiveTab = null;
         lastTabsKey = "";
         if (elTabs) elTabs.replaceChildren();
         if (elTempo) elTempo.innerText = "---";
@@ -199,11 +503,20 @@
         if (!elStatus) return;
 
         if (playing) {
-            elStatus.innerText = "PLAYING";
+            elStatus.textContent = "PLAYING";
             elStatus.className = "status playing";
             startMetronomePulse();
+        } else if (switchingTo) {
+            const spinner = document.createElement("span");
+            spinner.className = "spinner";
+            spinner.setAttribute("aria-hidden", "true");
+            const label = document.createElement("span");
+            label.textContent = `SWITCHING TO "${switchingTo.name}"…`;
+            elStatus.replaceChildren(spinner, label);
+            elStatus.className = "status switching";
+            stopMetronomePulse();
         } else {
-            elStatus.innerText = "STOPPED";
+            elStatus.textContent = "STOPPED";
             elStatus.className = "status stopped";
             stopMetronomePulse();
         }

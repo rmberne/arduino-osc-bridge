@@ -64,6 +64,7 @@ synchronization so status LEDs stay completely in sync with REAPER.
 | `POST /api/mixer/tracks/<1-64>/volume` `{"value": 0.0–1.0}` | `/track/<1-64>/volume` | Set normalized fader position |
 | `POST /api/mixer/tracks/<1-64>/mute` `{"value": bool}` | `/track/<1-64>/mute` | Mute / unmute a track |
 | `POST /api/mixer/tracks/<1-64>/solo` `{"value": bool}` | `/track/<1-64>/solo` | Solo / unsolo a track |
+| `POST /api/project/tabs/<index>` | `/action/40861` or `/action/40862` (× offset) | Switch to open project tab `<index>` (0-based); rejected (`409`) while playing or not ready |
 
 The bridge also sends the refresh bundle by itself whenever REAPER comes online.
 
@@ -96,8 +97,10 @@ header to move between the two views.
 REAPER's OSC surface doesn't report folders, colors or routing, and the mixer only covers the first 64 tracks, so the
 full list comes from the `reascripts/send_project_tracks.lua` ReaScript instead.
 
-Copy all three files from `reascripts/` (`__startup.lua`, `send_project_name.lua`, `send_project_tracks.lua`) into
-REAPER's `Scripts` folder (`~/Library/Application Support/REAPER/Scripts` on macOS). REAPER runs `__startup.lua`
+The macOS `.pkg` installs and updates these scripts automatically (see
+[REAPER scripts (macOS package install)](#reaper-scripts-macos-package-install)). Otherwise, copy all three files from
+`reascripts/` (`__startup.lua`, `send_project_name.lua`, `send_project_tracks.lua`) into REAPER's `Scripts` folder
+(`~/Library/Application Support/REAPER/Scripts` on macOS). REAPER runs `__startup.lua`
 automatically at launch, and it starts the other two. Each launch appends to `Scripts/__startup.log` (e.g.
 `started send_project_tracks.lua`), so you can confirm the scripts were started. Errors also show in REAPER's console. The script checks the project once a second, sends
 `/project/tracks` whenever something changes, and re-sends every 5 s so a restarted bridge catches up.
@@ -177,6 +180,22 @@ cargo build --release
 | `-h`, `--help`    | Print usage and exit.                                                                                                                                   |
 
 Example: `cargo run -- --no-arduino` or `./target/release/arduino-osc-bridge --no-web-server`.
+
+## REAPER scripts (macOS package install)
+
+The `.pkg` also installs the ReaScripts, because the bridge needs them. It stages a copy in
+`/Library/Application Support/arduino-osc-bridge/reascripts/`, then copies them into
+`~/Library/Application Support/REAPER/Scripts/` for the logged-in user (creating the folder if REAPER hasn't been run
+yet) and for every other user who already has a REAPER folder. Reinstalling or upgrading the package updates them.
+
+- `send_project_name.lua` and `send_project_tracks.lua` are always overwritten.
+- `__startup.lua` is installed if it's missing, and updated if it's the bridge's own launcher (it contains the
+  `@arduino-osc-bridge-launcher@` marker).
+- An older, manually copied launcher without the marker is backed up as `__startup.lua.bak.<timestamp>` and replaced.
+- Any other `__startup.lua` is left as it is: the launcher is installed as `arduino_osc_bridge_startup.lua` and a small
+  block between `-- >>> arduino-osc-bridge >>>` and `-- <<< arduino-osc-bridge <<<` is appended once to run it.
+
+If REAPER is running during the install, restart it to load the new scripts.
 
 ## Logs (macOS package install)
 

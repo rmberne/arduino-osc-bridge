@@ -276,6 +276,32 @@ async fn set_solo(
     .await
 }
 
+async fn switch_tab(
+    State(display_rx): State<watch::Receiver<ProjectState>>,
+    State(tx): State<mpsc::Sender<MixerCommand>>,
+    Path(index): Path<usize>,
+) -> StatusCode {
+    let steps = {
+        let state = display_rx.borrow();
+        if state.reaper != ReaperStatus::Ready || state.is_playing {
+            return StatusCode::CONFLICT;
+        }
+        let Some(active) = state.active_tab else {
+            return StatusCode::UNPROCESSABLE_ENTITY;
+        };
+        if index >= state.tabs.len() {
+            return StatusCode::UNPROCESSABLE_ENTITY;
+        }
+        index as isize - active as isize
+    };
+
+    if steps == 0 {
+        return StatusCode::NO_CONTENT;
+    }
+
+    send_mixer_command(&tx, MixerCommand::SwitchTab { steps }).await
+}
+
 fn create_app(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_html))
@@ -289,6 +315,7 @@ fn create_app(state: AppState) -> Router {
         .route("/api/mixer/tracks/{slot}/volume", post(set_volume))
         .route("/api/mixer/tracks/{slot}/mute", post(set_mute))
         .route("/api/mixer/tracks/{slot}/solo", post(set_solo))
+        .route("/api/project/tabs/{index}", post(switch_tab))
         .route("/ping", get(ping))
         .with_state(state)
 }
@@ -964,5 +991,138 @@ mod tests {
         assert!(event.contains(r#""name":"Song 2""#));
         assert!(event.contains(r#""tabs":["Song 1","Song 2","Song 3"]"#));
         assert!(event.contains(r#""active_tab":1"#));
+    }
+
+    fn post_empty(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn switch_tab_forwards_relative_steps_when_stopped() {
+        let (_display_tx, display_rx) = watch::channel(ProjectState {
+            name: "Song 2".to_string(),
+            tabs: vec![
+                "Song 1".to_string(),
+                "Song 2".to_string(),
+                "Song 3".to_string(),
+                "Song 4".to_string(),
+            ],
+            active_tab: Some(1),
+            bpm: 120.0,
+            is_playing: false,
+            reaper: ReaperStatus::Ready,
+        });
+        let (state, _mixer_tx, mut cmd_rx) = app_state(display_rx);
+        let app = create_app(state);
+
+        // Forward 2 tabs (index 1 -> 3)
+        let response = app
+            .clone()
+            .oneshot(post_empty("/api/project/tabs/3"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            cmd_rx.recv().await,
+            Some(MixerCommand::SwitchTab { steps: 2 })
+        );
+
+        // Backward 1 tab (index 1 -> 0)
+        let response = app
+            .clone()
+            .oneshot(post_empty("/api/project/tabs/0"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            cmd_rx.recv().await,
+            Some(MixerCommand::SwitchTab { steps: -1 })
+        );
+
+        // Same tab (index 1 -> 1): no-op, no OSC sent
+        let response = app
+            .oneshot(post_empty("/api/project/tabs/1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn switch_tab_rejects_while_playing_or_not_ready() {
+        let (display_tx, display_rx) = watch::channel(ProjectState {
+            name: "Song 1".to_string(),
+            tabs: vec!["Song 1".to_string(), "Song 2".to_string()],
+            active_tab: Some(0),
+            bpm: 120.0,
+            is_playing: true,
+            reaper: ReaperStatus::Ready,
+        });
+        let (state, _mixer_tx, mut cmd_rx) = app_state(display_rx);
+        let app = create_app(state);
+
+        // Playing -> 409 Conflict
+        let response = app
+            .clone()
+            .oneshot(post_empty("/api/project/tabs/1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Offline -> 409 Conflict
+        display_tx.send_modify(|s| {
+            s.is_playing = false;
+            s.reaper = ReaperStatus::Offline;
+        });
+        let response = app
+            .clone()
+            .oneshot(post_empty("/api/project/tabs/1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // NoProject -> 409 Conflict
+        display_tx.send_modify(|s| s.reaper = ReaperStatus::NoProject);
+        let response = app
+            .oneshot(post_empty("/api/project/tabs/1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn switch_tab_rejects_out_of_bounds_or_unknown_active_tab() {
+        let (display_tx, display_rx) = watch::channel(ProjectState {
+            name: "Song 1".to_string(),
+            tabs: vec!["Song 1".to_string(), "Song 2".to_string()],
+            active_tab: Some(0),
+            bpm: 120.0,
+            is_playing: false,
+            reaper: ReaperStatus::Ready,
+        });
+        let (state, _mixer_tx, mut cmd_rx) = app_state(display_rx);
+        let app = create_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_empty("/api/project/tabs/2"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        display_tx.send_modify(|s| s.active_tab = None);
+        let response = app
+            .oneshot(post_empty("/api/project/tabs/1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(cmd_rx.try_recv().is_err());
     }
 }

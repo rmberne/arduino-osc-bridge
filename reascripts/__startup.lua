@@ -6,6 +6,9 @@
 --
 -- Progress is written to <ResourcePath>/Scripts/__startup.log so it's easy
 -- to confirm the scripts were started.
+--
+-- @arduino-osc-bridge-launcher@ (marker used by the .pkg installer to
+-- recognise and update this file; keep it when editing).
 
 local scripts_dir = reaper.GetResourcePath() .. "/Scripts/"
 local log_path = scripts_dir .. "__startup.log"
