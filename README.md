@@ -14,12 +14,12 @@ synchronization so status LEDs stay completely in sync with REAPER.
   relying on optimistic local state. Works seamlessly when playback is toggled via laptop keyboard or UI clicks.
 - **Project Display Updates:** Shares REAPER project name (`/project/name` or `/title`), tempo (`/tempo/raw`) and
   transport (`/play` / `/stop`) feedback with the web display in real time.
-- **Mixer View (`/mixer`):** A landscape fader view of the current REAPER bank (8 tracks) for mixer engineers, with
-  bank navigation. Tracks whose name starts with `_` are hidden. Faders are locked by default (see
-  [Mixer view](#mixer-view)).
+- **Mixer View (`/mixer`):** A landscape fader view for mixer engineers, 8 tracks at a time with bank navigation.
+  Tracks whose name starts with `_` are hidden, and every bank is filled with visible tracks. Faders are locked by
+  default (see [Mixer view](#mixer-view)).
 - **Tracks View (`/tracks`):** A read-only overview of every track in the project (folders, colors, hardware outputs,
-  mute state, volume and mixer bank), so engineers know what to expect before the show. Tracks whose name starts with
-  `_` are hidden. Requires the `send_project_tracks.lua` ReaScript (see [Tracks view](#tracks-view)).
+  mute state, volume and mixer bank), so engineers know what to expect before the show. Shows all tracks, including
+  `_` ones hidden from the mixer. Requires the `send_project_tracks.lua` ReaScript (see [Tracks view](#tracks-view)).
 - **Dynamic Serial Auto-Detection:** Automatically scans `/dev` for Arduino devices (`cu.usbmodem*`, `cu.usbserial*`,
   `ttyACM*`, `ttyUSB*`) with continuous background polling (3s interval) to recover gracefully from unplugged cables or
   board resets.
@@ -52,17 +52,19 @@ synchronization so status LEDs stay completely in sync with REAPER.
 | `/tempo`             | Normalized Float | Ignored; REAPER's `/tempo` feedback is not BPM |            —            |
 | `/project/name`      | String         | Updates displayed project name             |            —            |
 | `/title`             | String         | Updates displayed project name             |            —            |
-| `/track/<1-8>/name`, `/number/str`, `/volume`, `/volume/str` | String / normalized Float | Updates the mixer bank state (`/mixer/events`) | — |
+| `/track/<1-64>/name`, `/number/str`, `/volume`, `/volume/str`, `/mute`, `/solo`, `/vu` | String / normalized Float | Updates the mixer state (`/mixer/events`) | — |
 | `/project/tracks`    | String (JSON track list) | Replaces the project track list (`/tracks/events`); sent by `send_project_tracks.lua` | — |
 
 ### Web UI to REAPER (Outbound UDP `127.0.0.1:8000`)
 
 | HTTP endpoint                                | OSC sent to REAPER          | Description                          |
 |:---------------------------------------------|:----------------------------|:-------------------------------------|
-| `POST /api/mixer/bank/next`                  | `/device/track/bank/+`      | Next bank of 8 tracks                |
-| `POST /api/mixer/bank/prev`                  | `/device/track/bank/-`      | Previous bank of 8 tracks            |
-| `POST /api/mixer/refresh`                    | `/action/41743`             | Refresh all surfaces (resend state)  |
-| `POST /api/mixer/tracks/<1-8>/volume` `{"value": 0.0–1.0}` | `/track/<1-8>/volume` | Set normalized fader position |
+| `POST /api/mixer/refresh`                    | Bundle: `/device/track/count 64`, `/device/track/bank/select 1`, `/action/41743` | Report tracks 1–64, then refresh all surfaces (resend state) |
+| `POST /api/mixer/tracks/<1-64>/volume` `{"value": 0.0–1.0}` | `/track/<1-64>/volume` | Set normalized fader position |
+| `POST /api/mixer/tracks/<1-64>/mute` `{"value": bool}` | `/track/<1-64>/mute` | Mute / unmute a track |
+| `POST /api/mixer/tracks/<1-64>/solo` `{"value": bool}` | `/track/<1-64>/solo` | Solo / unsolo a track |
+
+The bridge also sends the refresh bundle by itself whenever REAPER comes online.
 
 ---
 
@@ -86,11 +88,12 @@ synchronization so status LEDs stay completely in sync with REAPER.
 
 Open `http://<host>:3000/tracks` for a read-only list of every track in the current project: number, name (indented
 by folder), track color, hardware outputs, whether it feeds the master/parent, mute state, volume, and which mixer bank
-it is in. Tracks whose name starts with `_` are hidden, as in the mixer. Use the **Tracks / Mixer** switcher in the
+it is in. Unlike the mixer it shows every track, including those whose name starts with `_`; their Bank column shows
+"—" because the mixer skips them. Use the **Tracks / Mixer** switcher in the
 header to move between the two views.
 
-REAPER's OSC surface only reports one bank of 8 tracks, so the full list comes from the
-`reascripts/send_project_tracks.lua` ReaScript instead.
+REAPER's OSC surface doesn't report folders, colors or routing, and the mixer only covers the first 64 tracks, so the
+full list comes from the `reascripts/send_project_tracks.lua` ReaScript instead.
 
 Copy all three files from `reascripts/` (`__startup.lua`, `send_project_name.lua`, `send_project_tracks.lua`) into
 REAPER's `Scripts` folder (`~/Library/Application Support/REAPER/Scripts` on macOS). REAPER runs `__startup.lua`
@@ -120,15 +123,22 @@ The overlay is the `<reaper-status>` web component in `static/reaper-status.js`,
 
 ## Mixer view
 
-Open `http://<host>:3000/mixer` in landscape orientation. It shows one fader per track in REAPER's current OSC bank
-(8 tracks, per the `Default` pattern config), skipping tracks whose name starts with `_`. Use the **Bank** buttons to
-move between banks.
+Open `http://<host>:3000/mixer` in landscape orientation. It shows 8 faders at a time. Tracks whose name starts with
+`_` (click, cues, folders, ...) are skipped, and every bank is filled with the next visible tracks, so a bank never has
+gaps. The last bank is aligned to the end, so it may repeat a few tracks of the previous one. Use the **Bank** buttons
+to move between banks; they only change what the page shows.
+
+The mixer covers the first 64 tracks of the project. The bridge has REAPER's OSC surface report all of them at once
+(`/device/track/count 64`, sent on every refresh), so no REAPER setting needs to change. For slots past the project's last
+track REAPER reports placeholder tracks ("Track 25" at -inf); the bridge drops them using the track count from
+`send_project_tracks.lua`, so keep that script running (without it, the placeholders show up).
 
 The faders are built so the live mix can't be changed by accident:
 
 - Faders are **locked** by default. To unlock them, **press and hold** the lock button for 1 second.
 - They **relock automatically** after 15 s without fader activity, and also when you change bank, when the page goes
-  to the background, or when the connection drops. Tap the button to relock immediately.
+  to the background, when the connection drops, or when tracks added/removed/renamed in REAPER shift a different track
+  under a fader. Tap the button to relock immediately.
 - You can only move a fader by **dragging its cap**. Clicking the rail does nothing, the cap never jumps to the
   pointer, and small movements (under 6 px) are ignored.
 - Hold **Shift** (or **Alt**) while dragging for fine control.

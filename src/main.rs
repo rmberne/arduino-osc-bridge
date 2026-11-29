@@ -18,7 +18,7 @@
 //!   graceful shutdown via `Ctrl+C`.
 //! - [`web_server`] serves the stage monitor (`/`), the mixer view
 //!   (`/mixer`) and the read-only project track overview (`/tracks`), streams state over SSE, and relays mixer commands (fader
-//!   moves, bank changes) to [`osc_manager::run_mixer_outbound`].
+//!   moves, mute/solo) to [`osc_manager::run_mixer_outbound`].
 //!
 //! Command-line flags can disable parts of the program: `--no-arduino`
 //! skips the Arduino manager (and the tasks that only exist to serve it),
@@ -47,8 +47,8 @@ const SERIAL_CHANNEL_CAPACITY: usize = 32;
 /// from the OSC inbound task to the Arduino state bridge.
 const TRANSPORT_STATE_CHANNEL_CAPACITY: usize = 32;
 
-/// Capacity of the channel carrying mixer commands (fader moves, bank
-/// changes) from the web UI to the OSC mixer outbound task.
+/// Capacity of the channel carrying mixer commands (fader moves, mute/solo,
+/// refreshes) from the web UI to the OSC mixer outbound task.
 const MIXER_COMMAND_CHANNEL_CAPACITY: usize = 64;
 
 const USAGE: &str = "Usage: arduino-osc-bridge [OPTIONS]

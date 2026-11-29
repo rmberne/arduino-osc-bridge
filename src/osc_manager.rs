@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rosc::{OscMessage, OscPacket, OscType};
+use rosc::{OscBundle, OscMessage, OscPacket, OscType};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
@@ -23,8 +23,8 @@ const ADDR_STOP: &str = "/stop";
 const ADDR_PROJECT_NAME: &str = "/project/name";
 const ADDR_TITLE: &str = "/title";
 /// Full project track list as a JSON string, sent by the
-/// `send_project_tracks.lua` ReaScript (Reaper's OSC surface only reports
-/// one bank at a time).
+/// `send_project_tracks.lua` ReaScript (Reaper's OSC surface lacks routing,
+/// color and folder info, and is limited to [`TRACK_COUNT`] tracks).
 const ADDR_PROJECT_TRACKS: &str = "/project/tracks";
 /// Sent by `send_project_tracks.lua` when its script instance ends, which
 /// includes REAPER quitting.
@@ -36,16 +36,20 @@ const ADDR_REAPER_QUIT: &str = "/reaper/quit";
 pub const REAPER_TIMEOUT: Duration = Duration::from_secs(12);
 /// How often the inbound task checks for [`REAPER_TIMEOUT`].
 const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const ADDR_BANK_NEXT: &str = "/device/track/bank/+";
-const ADDR_BANK_PREV: &str = "/device/track/bank/-";
+/// Sets how many tracks the OSC surface reports at once (its bank size),
+/// overriding `DEVICE_TRACK_COUNT` from the pattern config.
+const ADDR_DEVICE_TRACK_COUNT: &str = "/device/track/count";
+/// Selects the surface's track bank (1-based).
+const ADDR_DEVICE_TRACK_BANK_SELECT: &str = "/device/track/bank/select";
 /// "Control surface: Refresh all surfaces": makes Reaper re-send its full
 /// feedback state (track names, volumes, tempo, ...).
 const ACTION_REFRESH_SURFACES: &str = "/action/41743";
 
-/// Number of tracks Reaper reports per bank (`DEVICE_TRACK_COUNT` in the
-/// `Default` OSC pattern config). Track feedback uses bank-relative slots
-/// `/track/1/...` to `/track/8/...`.
-pub const BANK_SIZE: usize = 8;
+/// Number of tracks the bridge asks Reaper's OSC surface to report at once
+/// (`/device/track/count`, sent with every refresh). With bank 1 selected,
+/// slot `N` in `/track/N/...` is project track `N`, so the whole mixer is
+/// visible without bank switching; the web UI pages through it instead.
+pub const TRACK_COUNT: usize = 64;
 
 pub type PlayState = Arc<AtomicBool>;
 
@@ -97,7 +101,7 @@ impl Default for ProjectState {
     }
 }
 
-/// One bank slot of Reaper's mixer, as reported by `/track/@/...` feedback.
+/// One slot of Reaper's mixer, as reported by `/track/@/...` feedback.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackState {
     /// Track name (`/track/@/name`). Empty when the slot has no track.
@@ -117,10 +121,26 @@ pub struct TrackState {
     pub vu: f32,
 }
 
-/// The currently selected bank of tracks, indexed by bank slot (0-based).
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The first [`TRACK_COUNT`] tracks of the project, indexed by slot
+/// (0-based, i.e. track number - 1).
+#[derive(Debug, Clone, PartialEq)]
 pub struct MixerState {
-    pub tracks: [TrackState; BANK_SIZE],
+    /// Always [`TRACK_COUNT`] entries.
+    pub tracks: Vec<TrackState>,
+    /// Number of tracks in the project, from `send_project_tracks.lua`.
+    /// REAPER reports slots past the last track as placeholder tracks
+    /// ("Track 25", -inf), indistinguishable from real unnamed tracks, so
+    /// only the first `track_count` slots are real. `None` until known.
+    pub track_count: Option<usize>,
+}
+
+impl Default for MixerState {
+    fn default() -> Self {
+        Self {
+            tracks: vec![TrackState::default(); TRACK_COUNT],
+            track_count: None,
+        }
+    }
 }
 
 /// A hardware output a track is routed to (1-based first channel).
@@ -168,21 +188,20 @@ pub struct TrackList {
 /// Mixer control requests coming from the web UI, to be relayed to Reaper.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MixerCommand {
-    BankNext,
-    BankPrev,
-    /// Ask Reaper to re-send its full feedback state.
+    /// Make sure Reaper reports tracks 1..=[`TRACK_COUNT`], then ask it to
+    /// re-send its full feedback state.
     Refresh,
-    /// Set the fader of bank slot `slot` (1-based) to a normalized value.
+    /// Set the fader of slot `slot` (1-based) to a normalized value.
     SetVolume {
         slot: usize,
         value: f32,
     },
-    /// Mute or unmute bank slot `slot` (1-based).
+    /// Mute or unmute slot `slot` (1-based).
     SetMute {
         slot: usize,
         muted: bool,
     },
-    /// Solo or unsolo bank slot `slot` (1-based).
+    /// Solo or unsolo slot `slot` (1-based).
     SetSolo {
         slot: usize,
         soloed: bool,
@@ -190,14 +209,28 @@ pub enum MixerCommand {
 }
 
 impl MixerCommand {
-    pub fn to_osc(self) -> OscMessage {
+    /// The OSC packet to send to Reaper. `Refresh` is a bundle so its
+    /// messages arrive together and in order.
+    pub fn to_packet(self) -> OscPacket {
         let (addr, args) = match self {
-            MixerCommand::BankNext => (ADDR_BANK_NEXT.to_string(), vec![OscType::Float(1.0)]),
-            MixerCommand::BankPrev => (ADDR_BANK_PREV.to_string(), vec![OscType::Float(1.0)]),
-            MixerCommand::Refresh => (
-                ACTION_REFRESH_SURFACES.to_string(),
-                vec![OscType::Float(1.0)],
-            ),
+            MixerCommand::Refresh => {
+                return OscPacket::Bundle(OscBundle {
+                    timetag: (0, 1).into(), // "immediately"
+                    content: [
+                        (ADDR_DEVICE_TRACK_COUNT, OscType::Int(TRACK_COUNT as i32)),
+                        (ADDR_DEVICE_TRACK_BANK_SELECT, OscType::Int(1)),
+                        (ACTION_REFRESH_SURFACES, OscType::Float(1.0)),
+                    ]
+                    .into_iter()
+                    .map(|(addr, arg)| {
+                        OscPacket::Message(OscMessage {
+                            addr: addr.to_string(),
+                            args: vec![arg],
+                        })
+                    })
+                    .collect(),
+                });
+            }
             MixerCommand::SetVolume { slot, value } => (
                 format!("/track/{slot}/volume"),
                 vec![OscType::Float(value.clamp(0.0, 1.0))],
@@ -211,7 +244,7 @@ impl MixerCommand {
                 vec![OscType::Float(if soloed { 1.0 } else { 0.0 })],
             ),
         };
-        OscMessage { addr, args }
+        OscPacket::Message(OscMessage { addr, args })
     }
 }
 
@@ -232,7 +265,7 @@ fn parse_track_update(msg: &OscMessage) -> Option<TrackUpdate> {
     let rest = msg.addr.strip_prefix("/track/")?;
     let (slot, field) = rest.split_once('/')?;
     let slot: usize = slot.parse().ok()?;
-    if !(1..=BANK_SIZE).contains(&slot) {
+    if !(1..=TRACK_COUNT).contains(&slot) {
         return None;
     }
     let slot = slot - 1;
@@ -412,7 +445,7 @@ pub async fn run_mixer_outbound(
                     info!("Mixer command channel closed, stopping OSC mixer outbound task");
                     break;
                 };
-                let packet = OscPacket::Message(command.to_osc());
+                let packet = command.to_packet();
                 if send_packet(&socket, target_addr, &packet).await {
                     debug!(?command, target = %target_addr, "Forwarded mixer command to Reaper");
                 }
@@ -438,7 +471,7 @@ pub async fn run_mixer_outbound(
 ///   emits [`TransportState::Stopped`] on `state_tx` and updates display state.
 ///
 /// - `/track/<slot>/{name,number/str,volume,volume/str,mute,solo,vu}` update the
-///   current bank's [`MixerState`].
+///   [`MixerState`].
 /// - `/project/tracks` (JSON string) replaces the project's [`TrackList`].
 ///
 /// `state_tx` carries domain-level events only; this module has no notion
@@ -485,7 +518,7 @@ async fn run_inbound_with_timeout(
         mixer_tx: &mixer_tx,
         tracks_tx: &tracks_tx,
     };
-    // Bank changes produce large bundles; size for the max UDP payload.
+    // Full refreshes produce large bundles; size for the max UDP payload.
     let mut buf = vec![0u8; 65_536];
     let mut last_packet = tokio::time::Instant::now();
     let mut liveness = tokio::time::interval(LIVENESS_CHECK_INTERVAL.min(reaper_timeout / 4));
@@ -554,7 +587,7 @@ pub(crate) fn mark_alive(sinks: &FeedbackSinks<'_>) -> bool {
 }
 
 async fn request_refresh(socket: &UdpSocket, reaper_addr: SocketAddr) {
-    let packet = OscPacket::Message(MixerCommand::Refresh.to_osc());
+    let packet = MixerCommand::Refresh.to_packet();
     if send_packet(socket, reaper_addr, &packet).await {
         debug!("Requested a full state refresh from REAPER");
     }
@@ -672,6 +705,12 @@ pub(crate) async fn handle_message(msg: OscMessage, sinks: &FeedbackSinks<'_>) {
                         ReaperStatus::NoProject
                     };
                     set_reaper_status(status, sinks).await;
+                    let count = tracks.len();
+                    mixer_tx.send_if_modified(|state| {
+                        let changed = state.track_count != Some(count);
+                        state.track_count = Some(count);
+                        changed
+                    });
                     // The script re-sends periodically; only notify on change.
                     tracks_tx.send_if_modified(|list| {
                         if list.tracks.as_ref() == Some(&tracks) {
@@ -747,27 +786,48 @@ mod tests {
         }
     }
 
+    /// Unwraps a single-message packet.
+    fn single(packet: OscPacket) -> OscMessage {
+        match packet {
+            OscPacket::Message(m) => m,
+            other => panic!("expected a single message, got {other:?}"),
+        }
+    }
+
+    /// The bundle `MixerCommand::Refresh` sends: 64-track bank, bank 1, refresh.
+    fn refresh_messages() -> Vec<OscPacket> {
+        vec![
+            OscPacket::Message(msg("/device/track/count", OscType::Int(64))),
+            OscPacket::Message(msg("/device/track/bank/select", OscType::Int(1))),
+            OscPacket::Message(msg("/action/41743", OscType::Float(1.0))),
+        ]
+    }
+
     #[test]
     fn mixer_commands_map_to_reaper_osc() {
+        match MixerCommand::Refresh.to_packet() {
+            OscPacket::Bundle(bundle) => assert_eq!(bundle.content, refresh_messages()),
+            other => panic!("refresh should be a bundle, got {other:?}"),
+        }
         assert_eq!(
-            MixerCommand::BankNext.to_osc(),
-            msg("/device/track/bank/+", OscType::Float(1.0))
-        );
-        assert_eq!(
-            MixerCommand::BankPrev.to_osc(),
-            msg("/device/track/bank/-", OscType::Float(1.0))
-        );
-        assert_eq!(
-            MixerCommand::Refresh.to_osc(),
-            msg("/action/41743", OscType::Float(1.0))
-        );
-        assert_eq!(
-            MixerCommand::SetVolume {
-                slot: 3,
-                value: 0.5
-            }
-            .to_osc(),
+            single(
+                MixerCommand::SetVolume {
+                    slot: 3,
+                    value: 0.5
+                }
+                .to_packet()
+            ),
             msg("/track/3/volume", OscType::Float(0.5))
+        );
+        assert_eq!(
+            single(
+                MixerCommand::SetVolume {
+                    slot: 64,
+                    value: 0.5
+                }
+                .to_packet()
+            ),
+            msg("/track/64/volume", OscType::Float(0.5))
         );
     }
 
@@ -777,16 +837,16 @@ mod tests {
             slot: 1,
             value: 1.5,
         };
-        assert_eq!(high.to_osc().args, vec![OscType::Float(1.0)]);
+        assert_eq!(single(high.to_packet()).args, vec![OscType::Float(1.0)]);
         let low = MixerCommand::SetVolume {
             slot: 1,
             value: -0.2,
         };
-        assert_eq!(low.to_osc().args, vec![OscType::Float(0.0)]);
+        assert_eq!(single(low.to_packet()).args, vec![OscType::Float(0.0)]);
     }
 
     #[test]
-    fn parses_track_feedback_for_bank_slots() {
+    fn parses_track_feedback_for_all_slots() {
         assert_eq!(
             parse_track_update(&msg("/track/1/name", OscType::String("Kick".into()))),
             Some(TrackUpdate::Name(0, "Kick".into()))
@@ -805,6 +865,10 @@ mod tests {
                 OscType::String("-3.20dB".into())
             )),
             Some(TrackUpdate::VolumeStr(1, "-3.20dB".into()))
+        );
+        assert_eq!(
+            parse_track_update(&msg("/track/64/name", OscType::String("Last".into()))),
+            Some(TrackUpdate::Name(63, "Last".into()))
         );
     }
 
@@ -835,28 +899,28 @@ mod tests {
     #[test]
     fn mute_and_solo_commands_map_to_reaper_osc() {
         assert_eq!(
-            MixerCommand::SetMute { slot: 2, muted: true }.to_osc(),
+            single(MixerCommand::SetMute { slot: 2, muted: true }.to_packet()),
             msg("/track/2/mute", OscType::Float(1.0))
         );
         assert_eq!(
-            MixerCommand::SetMute { slot: 2, muted: false }.to_osc(),
+            single(MixerCommand::SetMute { slot: 2, muted: false }.to_packet()),
             msg("/track/2/mute", OscType::Float(0.0))
         );
         assert_eq!(
-            MixerCommand::SetSolo { slot: 8, soloed: true }.to_osc(),
+            single(MixerCommand::SetSolo { slot: 8, soloed: true }.to_packet()),
             msg("/track/8/solo", OscType::Float(1.0))
         );
         assert_eq!(
-            MixerCommand::SetSolo { slot: 8, soloed: false }.to_osc(),
+            single(MixerCommand::SetSolo { slot: 8, soloed: false }.to_packet()),
             msg("/track/8/solo", OscType::Float(0.0))
         );
     }
 
     #[test]
-    fn ignores_unsupported_or_out_of_bank_track_feedback() {
+    fn ignores_unsupported_or_out_of_range_track_feedback() {
         for m in [
             msg("/track/0/name", OscType::String("x".into())),
-            msg("/track/9/name", OscType::String("x".into())),
+            msg("/track/65/name", OscType::String("x".into())),
             msg("/track/name", OscType::String("x".into())),
             msg("/track/1/pan", OscType::Float(0.3)),
             msg("/track/1/vu", OscType::Float(f32::NAN)),
@@ -936,7 +1000,7 @@ mod tests {
                     ..ProjectState::default()
                 }
             );
-            assert_eq!(*self.mixer_tx.borrow(), MixerState::default());
+            assert_eq!(self.mixer_tx.borrow().tracks, MixerState::default().tracks);
             assert!(!self.play_state.load(Ordering::Relaxed));
             assert_eq!(self.state_rx.try_recv(), Ok(TransportState::Stopped));
         }
@@ -961,6 +1025,7 @@ mod tests {
         .await;
         h.assert_cleared(ReaperStatus::NoProject);
         assert_eq!(h.tracks_tx.borrow().tracks, Some(vec![]));
+        assert_eq!(h.mixer_tx.borrow().track_count, Some(0));
 
         // Opening a project again makes REAPER ready.
         handle_message(
@@ -1054,7 +1119,7 @@ mod tests {
         )))
         .unwrap();
         // The task may not be bound yet; retry until it answers.
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 512];
         let size = loop {
             reaper.send_to(&packet, listen_addr).await.unwrap();
             if let Ok(Ok((size, _))) =
@@ -1064,10 +1129,10 @@ mod tests {
             }
         };
         let (_, refresh) = rosc::decoder::decode_udp(&buf[..size]).unwrap();
-        assert_eq!(
-            refresh,
-            OscPacket::Message(msg("/action/41743", OscType::Float(1.0)))
-        );
+        match refresh {
+            OscPacket::Bundle(bundle) => assert_eq!(bundle.content, refresh_messages()),
+            other => panic!("expected the refresh bundle, got {other:?}"),
+        }
         assert_eq!(display_rx.borrow_and_update().reaper, ReaperStatus::Ready);
 
         // Silence for longer than the timeout marks REAPER offline.
@@ -1086,7 +1151,7 @@ mod tests {
         let play_state = new_play_state();
         let (state_tx, _state_rx) = mpsc::channel::<TransportState>(4);
         let (display_tx, _) = watch::channel(ProjectState::default());
-        let (mixer_tx, _) = watch::channel(MixerState::default());
+        let (mixer_tx, mut mixer_rx) = watch::channel(MixerState::default());
         let (tracks_tx, mut tracks_rx) = watch::channel(TrackList::default());
         let sinks = FeedbackSinks {
             play_state: &play_state,
@@ -1120,9 +1185,13 @@ mod tests {
             );
         }
 
+        // The mixer learns how many slots hold real tracks.
+        assert_eq!(mixer_rx.borrow_and_update().track_count, Some(2));
+
         // Periodic re-sends of the same list must not wake SSE subscribers.
         handle_message(payload, &sinks).await;
         assert!(!tracks_rx.has_changed().unwrap());
+        assert!(!mixer_rx.has_changed().unwrap());
     }
 
     #[tokio::test]

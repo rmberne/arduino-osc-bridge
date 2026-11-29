@@ -271,7 +271,11 @@
 
 <script>
     // Read-only overview: this page never sends anything to REAPER.
-    const BANK_SIZE = 8; // must match the mixer view / REAPER's OSC bank size
+    // Shows every track, like REAPER's track list. The Bank column must
+    // match the mixer view, which skips `_` tracks and shows the rest of the
+    // first MIXER_TRACKS, BANK_SIZE at a time.
+    const BANK_SIZE = 8;
+    const MIXER_TRACKS = 64;
 
     const elConn = document.getElementById("conn");
     const elProject = document.getElementById("project-name");
@@ -280,7 +284,7 @@
     const elRows = document.getElementById("rows");
     const elMessage = document.getElementById("message");
 
-    const isHidden = (track) => track.name.startsWith("_");
+    const isHiddenInMixer = (track) => track.name.startsWith("_");
     const isColor = (c) => typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c);
 
     function formatOutputs(output) {
@@ -303,28 +307,8 @@
         return node;
     }
 
-    /**
-     * Hides `_` tracks while keeping indentation meaningful: a track's depth
-     * counts only its *visible* folder ancestors.
-     */
-    function visibleTracks(tracks) {
-        const ancestors = []; // stack of {depth, visible} for open folders
-        const result = [];
-        for (const track of tracks) {
-            while (ancestors.length && ancestors[ancestors.length - 1].depth >= track.depth) {
-                ancestors.pop();
-            }
-            const visible = !isHidden(track);
-            if (visible) {
-                const depth = ancestors.filter((a) => a.visible).length;
-                result.push({...track, visibleDepth: depth});
-            }
-            if (track.is_folder) ancestors.push({depth: track.depth, visible});
-        }
-        return result;
-    }
-
-    function renderRow(track) {
+    // `bank` is the mixer bank showing the track, or null if it isn't there.
+    function renderRow(track, bank) {
         const tr = el("tr");
         if (track.muted) tr.classList.add("muted");
         if (track.is_folder) tr.classList.add("folder");
@@ -334,7 +318,7 @@
         const name = el("td", "name");
         if (isColor(track.color)) name.style.borderLeftColor = track.color;
         const inner = el("div", "inner");
-        inner.style.setProperty("--depth", track.visibleDepth);
+        inner.style.setProperty("--depth", track.depth);
         if (track.is_folder) inner.appendChild(el("span", "folder-icon", "▾"));
         const label = el("span", "label", track.name || `Track ${track.number}`);
         label.title = label.textContent;
@@ -357,7 +341,13 @@
         tr.appendChild(status);
 
         tr.appendChild(el("td", "vol", formatVolume(track.volume_db)));
-        tr.appendChild(el("td", "bank", `${Math.ceil(track.number / BANK_SIZE)}`));
+        const bankCell = el("td", "bank", bank === null ? "—" : `${bank}`);
+        if (bank === null) {
+            bankCell.title = isHiddenInMixer(track)
+                ? "Not in the mixer (name starts with _)"
+                : `Not in the mixer (only the first ${MIXER_TRACKS} tracks are)`;
+        }
+        tr.appendChild(bankCell);
         return tr;
     }
 
@@ -374,8 +364,12 @@
             return;
         }
 
-        const tracks = visibleTracks(state.tracks);
-        elRows.replaceChildren(...tracks.map(renderRow));
+        const tracks = state.tracks;
+        let mixerIndex = 0; // position among the tracks the mixer shows
+        elRows.replaceChildren(...tracks.map((track) => {
+            const inMixer = !isHiddenInMixer(track) && track.number <= MIXER_TRACKS;
+            return renderRow(track, inMixer ? Math.floor(mixerIndex++ / BANK_SIZE) + 1 : null);
+        }));
         elTable.hidden = tracks.length === 0;
         elMessage.hidden = tracks.length > 0;
         if (tracks.length === 0) elMessage.textContent = "This project has no tracks to show.";

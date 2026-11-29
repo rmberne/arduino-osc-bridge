@@ -426,9 +426,9 @@
         <a href="/mixer" aria-current="page">Mixer</a>
     </nav>
     <div class="bank">
-        <button id="bank-prev" type="button" aria-label="Previous bank">&#9664; Bank</button>
+        <button id="bank-prev" type="button" aria-label="Previous tracks">&#9664; Bank</button>
         <div id="bank-label" class="bank-label">&ndash;</div>
-        <button id="bank-next" type="button" aria-label="Next bank">Bank &#9654;</button>
+        <button id="bank-next" type="button" aria-label="Next tracks">Bank &#9654;</button>
     </div>
     <button id="lock" class="lock" type="button">
         <div class="progress"></div>
@@ -447,7 +447,7 @@
     const DRAG_DEADZONE_PX = 6;       // movement ignored until the cap is dragged this far
     const FINE_FACTOR = 0.25;         // Shift/Alt while dragging = fine control
     const ECHO_GUARD_MS = 600;        // ignore server volume for a slot right after releasing it
-    const BANK_SIZE = 8;
+    const BANK_SIZE = 8;              // strips on screen
 
     const elStrips = document.getElementById("strips");
     const elProject = document.getElementById("project-name");
@@ -459,13 +459,17 @@
     document.documentElement.style.setProperty("--hold-ms", `${HOLD_TO_UNLOCK_MS}ms`);
 
     // ---------- Strips ----------
-    // One strip per bank slot, built once and updated in place.
+    // The bridge has REAPER report up to 64 tracks at once. Hidden (`_`)
+    // tracks are dropped here and the rest are shown BANK_SIZE at a time,
+    // so every bank is full. Bank buttons only change what this page
+    // shows; nothing is sent to REAPER. The BANK_SIZE strips are built once
+    // and bound to whichever track (`slot`) they currently show.
     const strips = [];
     const elEmpty = document.createElement("div");
     elEmpty.className = "empty";
-    elEmpty.textContent = "No tracks in this bank";
+    elEmpty.textContent = "No tracks to show";
 
-    for (let slot = 1; slot <= BANK_SIZE; slot++) {
+    for (let i = 0; i < BANK_SIZE; i++) {
         const el = document.createElement("section");
         el.className = "strip";
         el.hidden = true;
@@ -484,7 +488,7 @@
             </div>
             <div class="label"><div class="num"></div><div class="name"></div></div>`;
         const strip = {
-            slot,
+            slot: null,         // REAPER slot (= track number) shown, or null
             el,
             db: el.querySelector(".db"),
             fader: el.querySelector(".fader"),
@@ -503,8 +507,6 @@
             volume: 0,          // local fader position (normalized 0..1)
             dragging: false,
             guardUntil: 0,      // ignore server volume until this timestamp
-            inFlight: false,    // a volume request is pending
-            pending: null,      // latest value waiting to be sent
         };
         attachFaderHandlers(strip);
         attachToggleHandlers(strip);
@@ -523,23 +525,43 @@
         return track.name !== "" || track.number !== "";    // empty bank slot
     }
 
+    // Points a strip at another track (or none), dropping everything that
+    // belonged to the previous one.
+    function bindStrip(strip, slot) {
+        endDrag(strip);
+        strip.slot = slot;
+        strip.guardUntil = 0;
+        strip.el.hidden = slot === null;
+        resetMeter(strip);
+        clearPending(strip.muteBtn);
+        clearPending(strip.soloBtn);
+    }
+
+    let bank = 0;            // index of the bank shown
+    let bankCount = 0;
+    let lastState = null;    // latest mixer state, to re-render on bank change
+
     function renderMixer(state) {
-        let visible = 0;
-        const numbers = [];
-        for (const track of state.tracks) {
-            const strip = strips[track.slot - 1];
-            if (!strip) continue;
+        lastState = state;
+        const visible = state.tracks.filter(isVisibleTrack);
+        bankCount = Math.ceil(visible.length / BANK_SIZE);
+        bank = Math.max(0, Math.min(bank, bankCount - 1));
+        // The last bank is aligned to the end so it is full too (it may
+        // repeat a few tracks of the previous bank).
+        const start = Math.max(0, Math.min(bank * BANK_SIZE, visible.length - BANK_SIZE));
+        const shown = visible.slice(start, start + BANK_SIZE);
 
-            const n = parseInt(track.number, 10);
-            if (!Number.isNaN(n)) numbers.push(n);
-
-            const show = isVisibleTrack(track);
-            strip.el.hidden = !show;
-            if (!show) {
-                resetMeter(strip);
-                continue;
+        let reassigned = false;
+        strips.forEach((strip, i) => {
+            const track = shown[i];
+            const slot = track ? track.slot : null;
+            if (strip.slot !== slot) {
+                // A different track slid under a fader (tracks added,
+                // removed or renamed in REAPER): require a fresh unlock.
+                if (strip.slot !== null) reassigned = true;
+                bindStrip(strip, slot);
             }
-            visible++;
+            if (!track) return;
 
             strip.num.textContent = track.number ? `#${track.number}` : "";
             strip.name.textContent = track.name || `Track ${track.number}`;
@@ -552,11 +574,16 @@
             if (!strip.dragging && performance.now() >= strip.guardUntil) {
                 setFaderPosition(strip, track.volume);
             }
-        }
-        elEmpty.hidden = visible > 0;
+        });
+        if (reassigned && unlocked) setUnlocked(false);
+
+        elEmpty.hidden = shown.length > 0;
+        const numbers = shown.map((t) => parseInt(t.number, 10)).filter((n) => !Number.isNaN(n));
         elBankLabel.textContent = numbers.length
             ? `Tracks ${Math.min(...numbers)}–${Math.max(...numbers)}`
             : "–";
+        elBankLabel.title = bankCount ? `Bank ${bank + 1} of ${bankCount}` : "";
+        updateBankButtons();
     }
 
     // ---------- Meters ----------
@@ -789,7 +816,7 @@
             startValue = value;
 
             setFaderPosition(strip, value);
-            queueVolume(strip, value);
+            queueVolume(strip.slot, value);
             bumpRelock();
         });
 
@@ -818,20 +845,25 @@
         strip.guardUntil = performance.now() + ECHO_GUARD_MS;
     }
 
-    // At most one request in flight per fader; the newest value always wins
-    // and the final position is always sent.
-    function queueVolume(strip, value) {
-        strip.pending = value;
-        if (!strip.inFlight) flushVolume(strip);
+    // At most one request in flight per track; the newest value always wins
+    // and the final position is always sent. Queues are per REAPER slot, not
+    // per strip, so a value is never sent to a track the strip moved to.
+    const volumeQueues = new Map(); // slot -> {inFlight, pending}
+
+    function queueVolume(slot, value) {
+        let queue = volumeQueues.get(slot);
+        if (!queue) volumeQueues.set(slot, queue = {inFlight: false, pending: null});
+        queue.pending = value;
+        if (!queue.inFlight) flushVolume(slot, queue);
     }
 
-    async function flushVolume(strip) {
-        while (strip.pending !== null) {
-            const value = strip.pending;
-            strip.pending = null;
-            strip.inFlight = true;
+    async function flushVolume(slot, queue) {
+        while (queue.pending !== null) {
+            const value = queue.pending;
+            queue.pending = null;
+            queue.inFlight = true;
             try {
-                const res = await fetch(`/api/mixer/tracks/${strip.slot}/volume`, {
+                const res = await fetch(`/api/mixer/tracks/${slot}/volume`, {
                     method: "POST",
                     headers: {"Content-Type": "application/json"},
                     body: JSON.stringify({value}),
@@ -840,12 +872,29 @@
             } catch (err) {
                 console.warn("Volume request failed:", err);
             } finally {
-                strip.inFlight = false;
+                queue.inFlight = false;
             }
         }
     }
 
-    // ---------- Bank navigation ----------
+    // ---------- Bank navigation (local paging) ----------
+    const elBankPrev = document.getElementById("bank-prev");
+    const elBankNext = document.getElementById("bank-next");
+
+    function updateBankButtons() {
+        elBankPrev.disabled = !reaperReady || bank <= 0;
+        elBankNext.disabled = !reaperReady || bank >= bankCount - 1;
+    }
+
+    function showBank(index) {
+        setUnlocked(false); // new tracks under the faders: require a fresh unlock
+        bank = index;
+        if (lastState) renderMixer(lastState);
+    }
+
+    elBankPrev.addEventListener("click", () => showBank(bank - 1));
+    elBankNext.addEventListener("click", () => showBank(bank + 1));
+
     async function post(url) {
         try {
             const res = await fetch(url, {method: "POST"});
@@ -854,15 +903,6 @@
             console.warn(`${url} failed:`, err);
         }
     }
-
-    document.getElementById("bank-prev").addEventListener("click", () => {
-        setUnlocked(false); // new tracks under the faders: require a fresh unlock
-        post("/api/mixer/bank/prev");
-    });
-    document.getElementById("bank-next").addEventListener("click", () => {
-        setUnlocked(false);
-        post("/api/mixer/bank/next");
-    });
 
     // ---------- Server events ----------
     let connected = false;
@@ -877,7 +917,7 @@
     const mixerEvents = new EventSource("/mixer/events");
     mixerEvents.onopen = () => {
         setConnected(true);
-        // Ask Reaper to re-send the current bank so we start from fresh state.
+        // Ask Reaper to re-send all tracks so we start from fresh state.
         post("/api/mixer/refresh");
     };
     mixerEvents.onmessage = (event) => {
@@ -892,11 +932,10 @@
     // REAPER status: when it closes or the project closes, the bridge clears
     // the mixer state; here we also lock the faders and disable bank buttons.
     let reaperReady = false;
-    const elBankButtons = [document.getElementById("bank-prev"), document.getElementById("bank-next")];
 
     function setReaperReady(ready) {
         reaperReady = ready;
-        for (const button of elBankButtons) button.disabled = !ready;
+        updateBankButtons();
         if (!ready) {
             setUnlocked(false);
             elProject.textContent = "";

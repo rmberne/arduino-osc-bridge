@@ -1,5 +1,5 @@
 use crate::osc_manager::{
-    MixerCommand, MixerState, ProjectState, ReaperStatus, TrackList, TrackState, BANK_SIZE,
+    MixerCommand, MixerState, ProjectState, ReaperStatus, TrackList, TrackState, TRACK_COUNT,
 };
 use axum::extract::{FromRef, Path};
 use axum::http::{header, StatusCode};
@@ -84,7 +84,7 @@ impl<'a> From<&'a ProjectState> for DisplayStateDTO<'a> {
 
 #[derive(Serialize)]
 struct TrackDTO<'a> {
-    /// 1-based bank slot, used to address the track in commands.
+    /// 1-based slot (= track number), used to address the track in commands.
     slot: usize,
     name: &'a str,
     number: &'a str,
@@ -103,12 +103,16 @@ struct MixerStateDTO<'a> {
 
 impl<'a> From<&'a MixerState> for MixerStateDTO<'a> {
     fn from(state: &'a MixerState) -> Self {
-        // All slots are sent as-is; filtering (e.g. hidden `_` tracks) is
-        // the UI's job.
+        // Slots without a real track (empty, or REAPER's placeholders past
+        // the project's last track) are skipped; this also keeps the
+        // frequent meter events small. Other filtering (e.g. hidden `_`
+        // tracks) is the UI's job.
         let tracks = state
             .tracks
             .iter()
+            .take(state.track_count.unwrap_or(TRACK_COUNT))
             .enumerate()
+            .filter(|(_, t)| !t.name.is_empty() || !t.number.is_empty())
             .map(|(i, t): (usize, &'a TrackState)| TrackDTO {
                 slot: i + 1,
                 name: &t.name,
@@ -192,8 +196,8 @@ async fn mixer_sse_handler(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-/// Streams the full project track list. Like the mixer stream, hidden (`_`)
-/// tracks are included; the UI filters them.
+/// Streams the full project track list, including `_` tracks (the tracks
+/// view shows them all).
 async fn tracks_sse_handler(
     State(rx): State<watch::Receiver<TrackList>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -210,14 +214,6 @@ async fn send_mixer_command(tx: &mpsc::Sender<MixerCommand>, command: MixerComma
     }
 }
 
-async fn bank_next(State(tx): State<mpsc::Sender<MixerCommand>>) -> StatusCode {
-    send_mixer_command(&tx, MixerCommand::BankNext).await
-}
-
-async fn bank_prev(State(tx): State<mpsc::Sender<MixerCommand>>) -> StatusCode {
-    send_mixer_command(&tx, MixerCommand::BankPrev).await
-}
-
 async fn refresh(State(tx): State<mpsc::Sender<MixerCommand>>) -> StatusCode {
     send_mixer_command(&tx, MixerCommand::Refresh).await
 }
@@ -227,7 +223,7 @@ async fn set_volume(
     Path(slot): Path<usize>,
     Json(req): Json<VolumeRequest>,
 ) -> StatusCode {
-    if !(1..=BANK_SIZE).contains(&slot) || !(0.0..=1.0).contains(&req.value) {
+    if !(1..=TRACK_COUNT).contains(&slot) || !(0.0..=1.0).contains(&req.value) {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
     send_mixer_command(
@@ -245,7 +241,7 @@ async fn set_mute(
     Path(slot): Path<usize>,
     Json(req): Json<ToggleRequest>,
 ) -> StatusCode {
-    if !(1..=BANK_SIZE).contains(&slot) {
+    if !(1..=TRACK_COUNT).contains(&slot) {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
     send_mixer_command(
@@ -263,7 +259,7 @@ async fn set_solo(
     Path(slot): Path<usize>,
     Json(req): Json<ToggleRequest>,
 ) -> StatusCode {
-    if !(1..=BANK_SIZE).contains(&slot) {
+    if !(1..=TRACK_COUNT).contains(&slot) {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
     send_mixer_command(
@@ -285,8 +281,6 @@ fn create_app(state: AppState) -> Router {
         .route("/tracks", get(tracks_html))
         .route("/tracks/events", get(tracks_sse_handler))
         .route("/reaper-status.js", get(reaper_status_js))
-        .route("/api/mixer/bank/next", post(bank_next))
-        .route("/api/mixer/bank/prev", post(bank_prev))
         .route("/api/mixer/refresh", post(refresh))
         .route("/api/mixer/tracks/{slot}/volume", post(set_volume))
         .route("/api/mixer/tracks/{slot}/mute", post(set_mute))
@@ -511,7 +505,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixer_events_stream_all_bank_slots_including_hidden_tracks() {
+    async fn mixer_events_stream_occupied_slots_including_hidden_tracks() {
         let (_, display_rx) = watch::channel(ProjectState::default());
         let (state, mixer_tx, _cmd_rx) = app_state(display_rx);
         let app = create_app(state);
@@ -533,7 +527,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let initial = String::from_utf8(initial.to_vec()).unwrap();
-        assert_eq!(initial.matches(r#""slot":"#).count(), BANK_SIZE);
+        // No tracks yet: empty slots are not sent.
+        assert!(initial.contains(r#"{"tracks":[]}"#), "{initial}");
 
         mixer_tx.send_modify(|s| {
             s.tracks[0].name = "Bass".into();
@@ -543,6 +538,7 @@ mod tests {
             s.tracks[0].muted = true;
             s.tracks[0].vu = 0.5;
             s.tracks[1].name = "_Click".into();
+            s.tracks[63].number = "64".into();
         });
         let updated = tokio::time::timeout(Duration::from_secs(1), body.next())
             .await
@@ -555,6 +551,20 @@ mod tests {
         ));
         // Filtering hidden tracks is the UI's job; the stream carries them.
         assert!(updated.contains(r#""name":"_Click""#));
+        assert!(updated.contains(r#""slot":64"#));
+        assert_eq!(updated.matches(r#""slot":"#).count(), 3);
+
+        // Once the project's track count is known, REAPER's placeholder
+        // tracks past the end (here slot 64) are dropped.
+        mixer_tx.send_modify(|s| s.track_count = Some(2));
+        let counted = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let counted = String::from_utf8(counted.to_vec()).unwrap();
+        assert_eq!(counted.matches(r#""slot":"#).count(), 2, "{counted}");
+        assert!(!counted.contains(r#""slot":64"#));
     }
 
     #[tokio::test]
@@ -564,8 +574,6 @@ mod tests {
         let app = create_app(state);
 
         for (uri, expected) in [
-            ("/api/mixer/bank/next", MixerCommand::BankNext),
-            ("/api/mixer/bank/prev", MixerCommand::BankPrev),
             ("/api/mixer/refresh", MixerCommand::Refresh),
         ] {
             let response = app
@@ -609,9 +617,9 @@ mod tests {
                 MixerCommand::SetMute { slot: 2, muted: false },
             ),
             (
-                "/api/mixer/tracks/8/solo",
+                "/api/mixer/tracks/64/solo",
                 r#"{"value":true}"#,
-                MixerCommand::SetSolo { slot: 8, soloed: true },
+                MixerCommand::SetSolo { slot: 64, soloed: true },
             ),
         ] {
             let response = app.clone().oneshot(post_json(uri, body)).await.unwrap();
@@ -628,9 +636,9 @@ mod tests {
 
         for uri in [
             "/api/mixer/tracks/0/mute",
-            "/api/mixer/tracks/9/mute",
+            "/api/mixer/tracks/65/mute",
             "/api/mixer/tracks/0/solo",
-            "/api/mixer/tracks/9/solo",
+            "/api/mixer/tracks/65/solo",
         ] {
             let response = app
                 .clone()
@@ -660,6 +668,7 @@ mod tests {
             .await
             .unwrap();
 
+        mixer_tx.send_modify(|s| s.tracks[0].number = "1".into());
         for i in 1..=50 {
             mixer_tx.send_modify(|s| s.tracks[0].vu = i as f32 / 50.0);
         }
@@ -680,7 +689,7 @@ mod tests {
 
         for (uri, body) in [
             ("/api/mixer/tracks/0/volume", r#"{"value":0.5}"#),
-            ("/api/mixer/tracks/9/volume", r#"{"value":0.5}"#),
+            ("/api/mixer/tracks/65/volume", r#"{"value":0.5}"#),
             ("/api/mixer/tracks/1/volume", r#"{"value":1.5}"#),
             ("/api/mixer/tracks/1/volume", r#"{"value":-0.1}"#),
         ] {
